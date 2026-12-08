@@ -1,0 +1,1472 @@
+# Review package: 2fe876e..HEAD
+
+## Commits
+f3aa7b1 ci: use exact release versions in action pin comments
+6d54026 fix(web): stop idle request bodies from stalling codex-web and close desynced connections
+
+## Files changed
+ .github/workflows/build.yml                        |   8 +-
+ .github/workflows/linux-startup-tests.yml          |   4 +-
+ .github/workflows/pull-request-validation.yml      |  10 +-
+ .github/workflows/updater-tests.yml                |   4 +-
+ README.md                                          |   4 +-
+ src-tauri/Cargo.toml                               |   8 +-
+ src-tauri/src/web.rs                               | 349 +++++++++++++++++++--
+ src-tauri/vendor/tiny_http-0.12.0/src/client.rs    |  45 ++-
+ .../vendor/tiny_http-0.12.0/src/connection.rs      |  15 +
+ src-tauri/vendor/tiny_http-0.12.0/src/lib.rs       |  29 ++
+ src-tauri/vendor/tiny_http-0.12.0/src/request.rs   |  17 +-
+ src-tauri/vendor/tiny_http-0.12.0/src/test.rs      |   1 +
+ .../tiny_http-0.12.0/src/util/equal_reader.rs      |  85 +++--
+ 13 files changed, 512 insertions(+), 67 deletions(-)
+
+## Diff
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index e9082eb..a9dd0b9 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -35,33 +35,33 @@ jobs:
+             target: x86_64-unknown-linux-gnu
+             name: linux-x64
+           - platform: windows-latest
+             target: x86_64-pc-windows-msvc
+             name: windows-x64
+ 
+     runs-on: ${{ matrix.platform }}
+ 
+     steps:
+       - name: Checkout
+-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+         with:
+           fetch-depth: 0
+           # tauri-action authenticates with GITHUB_TOKEN from env, not git credentials.
+           persist-credentials: false
+ 
+       - name: Setup Node.js
+-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
++        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+         with:
+           node-version: 20
+ 
+       - name: Setup pnpm
+-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
++        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+ 
+       - name: Install Rust
+         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+         with:
+           targets: ${{ matrix.target }}
+ 
+       - name: Install dependencies (Ubuntu)
+         if: matrix.platform == 'ubuntu-22.04'
+         run: |
+           sudo apt-get update
+@@ -105,21 +105,21 @@ jobs:
+             note="$(git for-each-ref --format='%(contents)' "$remote_tag_ref")"
+           fi
+           delim="EOF_$(openssl rand -hex 16)"
+           {
+             echo "note<<$delim"
+             echo "$note"
+             echo "$delim"
+           } >> "$GITHUB_OUTPUT"
+ 
+       - name: Build and release
+-        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
++        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
+         env:
+           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+         with:
+           tagName: ${{ steps.tag.outputs.tag }}
+           releaseName: ${{ steps.tag.outputs.tag }}
+           releaseBody: ${{ steps.release_note.outputs.note }}
+           generateReleaseNotes: true
+           releaseDraft: false
+diff --git a/.github/workflows/linux-startup-tests.yml b/.github/workflows/linux-startup-tests.yml
+index 3f0908f..e7b9d3e 100644
+--- a/.github/workflows/linux-startup-tests.yml
++++ b/.github/workflows/linux-startup-tests.yml
+@@ -5,23 +5,23 @@ on:
+   push:
+     branches: [main, 'fix/**']
+ 
+ permissions:
+   contents: read
+ 
+ jobs:
+   linux-startup:
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+         with:
+           persist-credentials: false
+       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
++      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+         with:
+           node-version: '22'
+       - name: Test GTK module filtering
+         run: |
+           rustc --edition=2021 --test src-tauri/src/linux_gtk.rs -o "$RUNNER_TEMP/linux-gtk-tests"
+           "$RUNNER_TEMP/linux-gtk-tests"
+       - name: Test the Linux entry point before Tauri initialization
+         run: node --experimental-strip-types --test tests/linuxGtkStartup.test.ts
+diff --git a/.github/workflows/pull-request-validation.yml b/.github/workflows/pull-request-validation.yml
+index a86b0cb..99c9fbf 100644
+--- a/.github/workflows/pull-request-validation.yml
++++ b/.github/workflows/pull-request-validation.yml
+@@ -9,48 +9,48 @@ concurrency:
+ 
+ permissions:
+   contents: read
+ 
+ jobs:
+   frontend:
+     name: Frontend
+     runs-on: ubuntu-latest
+     steps:
+       - name: Checkout
+-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
++        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+         with:
+           persist-credentials: false
+ 
+       - name: Setup Node.js
+-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
++        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+         with:
+           node-version: 24
+           package-manager-cache: false
+ 
+       - name: Setup pnpm
+-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
++        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+ 
+       - name: Install frontend dependencies
+         run: pnpm install --frozen-lockfile
+ 
+       - name: Build frontend
+         run: pnpm build
+ 
+       - name: Run frontend tests
+         run: pnpm test
+ 
+   rust:
+     name: Rust tests and format
+     runs-on: ubuntu-22.04
+     steps:
+       - name: Checkout
+-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
++        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+         with:
+           persist-credentials: false
+           fetch-depth: 0
+ 
+       - name: Install system dependencies
+         run: |
+           sudo apt-get update
+           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+ 
+       - name: Install Rust
+@@ -74,19 +74,19 @@ jobs:
+ 
+   platform-check:
+     name: Platform compile (${{ matrix.os }})
+     strategy:
+       fail-fast: false
+       matrix:
+         os: [macos-latest, windows-latest]
+     runs-on: ${{ matrix.os }}
+     steps:
+       - name: Checkout
+-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
++        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+         with:
+           persist-credentials: false
+ 
+       - name: Install Rust
+         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+ 
+       - name: Compile platform-specific Rust
+         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+diff --git a/.github/workflows/updater-tests.yml b/.github/workflows/updater-tests.yml
+index 855c82a..9b9677f 100644
+--- a/.github/workflows/updater-tests.yml
++++ b/.github/workflows/updater-tests.yml
+@@ -5,18 +5,18 @@ on:
+   push:
+     branches: [main]
+ 
+ permissions:
+   contents: read
+ 
+ jobs:
+   updater-tests:
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+         with:
+           persist-credentials: false
+-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
++      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+         with:
+           node-version: "22"
+       - name: Run updater regression tests
+         run: npm run test:updater
+diff --git a/README.md b/README.md
+index 5b9cd0d..a1724da 100644
+--- a/README.md
++++ b/README.md
+@@ -103,26 +103,28 @@ On startup the server prints an access URL:
+ ```text
+ Open: http://localhost:3210/#token=<token>
+ ```
+ 
+ The token is a secret. Anyone who has it can control your accounts, so do not share the URL or paste it into chats or screenshots. The page moves the token out of the address bar after loading, but the full `#token=` URL may already have been recorded in browser history or synced between devices. Prefer a private window, or clear that history entry afterwards. When the server is bound to `0.0.0.0` it prints an extra reminder that the dashboard is reachable from your network.
+ 
+ Optional environment variables:
+ 
+ - `CODEX_SWITCHER_WEB_HOST` to override the bind host
+ - `CODEX_SWITCHER_WEB_PORT` to override the port
+-- `CODEX_SWITCHER_WEB_TOKEN` to set your own token instead of a generated one. It must be at least 32 characters long and contain at least 8 distinct characters; weaker values are rejected at startup.
++- `CODEX_SWITCHER_WEB_TOKEN` to set your own token instead of a generated one. It must be at least 32 characters long and contain at least 8 distinct characters, using only `A-Z a-z 0-9 . _ ~ -`; other values are rejected at startup.
+ 
+ The browser dashboard serves the same UI and backend actions through `/api/invoke/*`, which makes it usable over LAN, Tailscale, or a remote host tunnel.
+ 
+ > **HTTP is cleartext.** The token and all account data cross the network unencrypted, so anyone on the path can read them. Do not expose the port on an untrusted network. Prefer keeping it on localhost and reaching it through `tailscale serve` or an SSH tunnel (`ssh -L 3210:localhost:3210 <host>`).
+ 
++> **Reverse proxies:** if a proxy (for example `tailscale serve`) rewrites the `Host` header, browser requests can be rejected with `403` by the Origin check. If that happens, use the machine's tailnet address directly or an SSH tunnel.
++
+ Slim export is unavailable in web mode. Use the encrypted full backup instead.
+ 
+ ## Backups
+ 
+ Full backups (`.cswf` files) are encrypted with a passphrase that you choose when you export:
+ 
+ - The passphrase must be at least 12 characters long. There is no way to recover a backup if you forget it.
+ - Importing a backup asks for the same passphrase.
+ - Older backups created before passphrases were required still import: leave the passphrase blank. Those files are protected only by a key that is public in the source code, so they are effectively unencrypted. Re-export them with a passphrase and delete the old files.
+ 
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 81eaf67..d1d50dc 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -44,13 +44,17 @@ subtle = "2"
+ [target.'cfg(target_os = "macos")'.dependencies]
+ plist = "1"
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading"] }
+ 
+ [patch.crates-io]
+ # Temporary backport of tray-icon PR #365: macOS 27 can swallow left-clicks while an NSMenu stays attached.
+ # Remove this entry and vendor/tray-icon-0.21.3 once Tauri resolves to tray-icon >= 0.25.1 (or another release containing that fix), then refresh Cargo.lock.
+ tray-icon = { path = "vendor/tray-icon-0.21.3" }
+-# Local patch of tiny_http 0.12.0: EqualReader::drop allocated a buffer sized by the client-declared Content-Length, so one unauthenticated request with a huge value aborted the process (it also affects the OAuth callback server).
+-# Remove this entry and vendor/tiny_http-0.12.0 once an upstream tiny_http release bounds that drain, then refresh Cargo.lock.
++# Local patch of tiny_http 0.12.0 (also used by the OAuth callback server), all marked "codex-switcher patch":
++# - util/equal_reader.rs: EqualReader::drop allocated a buffer sized by the client-declared Content-Length (one unauthenticated request aborted the process); it now drains through a fixed buffer within a 16 MiB / 10 s budget.
++# - lib.rs + connection.rs: accepted sockets get 10 s read/write timeouts (DEFAULT_SOCKET_TIMEOUT; Server::http_with_timeout / from_listener_with_timeout to override), so an idle client cannot block a thread forever.
++# - request.rs: a request's leftover body is drained on a short-lived thread when the Request is dropped, not on the handler thread.
++# - client.rs + equal_reader.rs + request.rs: if a body is not fully drained (budget, timeout, EOF), the connection is poisoned and closed instead of parsing the leftover bytes as the next request (no desync/smuggling); requests with Transfer-Encoding always close the connection after the response.
++# Remove this entry and vendor/tiny_http-0.12.0 only once an upstream release covers all of the above (or web.rs moves to another server), then refresh Cargo.lock.
+ tiny_http = { path = "vendor/tiny_http-0.12.0" }
+diff --git a/src-tauri/src/web.rs b/src-tauri/src/web.rs
+index bf1f41b..d71863d 100644
+--- a/src-tauri/src/web.rs
++++ b/src-tauri/src/web.rs
+@@ -1,14 +1,16 @@
+ use std::collections::HashSet;
+ use std::fs;
+ use std::io::Read;
+ use std::path::{Component, Path, PathBuf};
++use std::sync::Arc;
++use std::thread::JoinHandle;
+ 
+ use anyhow::Context;
+ use base64::{
+     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+     Engine as _,
+ };
+ use rand::RngCore;
+ use serde::de::DeserializeOwned;
+ use serde::Deserialize;
+ use serde_json::{json, Value};
+@@ -90,20 +92,31 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; st
+ 
+ /// Use the env override when set (validated), else generate 32 random bytes as base64url.
+ pub fn resolve_web_token(env_value: Option<String>) -> anyhow::Result<String> {
+     match env_value {
+         None => {
+             let mut bytes = [0u8; 32];
+             rand::rng().fill_bytes(&mut bytes);
+             Ok(URL_SAFE_NO_PAD.encode(bytes))
+         }
+         Some(value) => {
++            // The token is printed into a URL fragment and sent back in an HTTP header,
++            // so only unreserved URL characters survive both unchanged. The value is
++            // never echoed in the error.
++            if !value
++                .chars()
++                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-'))
++            {
++                anyhow::bail!(
++                    "CODEX_SWITCHER_WEB_TOKEN may only contain the characters A-Z a-z 0-9 . _ ~ - (no spaces, newlines or other symbols)"
++                );
++            }
+             let distinct: HashSet<char> = value.chars().collect();
+             if value.chars().count() < 32 || distinct.len() < 8 {
+                 anyhow::bail!(
+                     "CODEX_SWITCHER_WEB_TOKEN must be at least 32 characters with at least 8 distinct characters"
+                 );
+             }
+             Ok(value)
+         }
+     }
+ }
+@@ -183,51 +196,105 @@ fn static_security_headers() -> Vec<Header> {
+         ("Content-Security-Policy", CONTENT_SECURITY_POLICY),
+         ("X-Content-Type-Options", "nosniff"),
+         ("Referrer-Policy", "no-referrer"),
+         ("X-Frame-Options", "DENY"),
+     ]
+     .into_iter()
+     .map(|(name, value)| header(name, value).expect("static header is valid"))
+     .collect()
+ }
+ 
++/// Number of threads that take requests off the shared queue. One slow or hostile
++/// client then cannot hold up every other client.
++const HANDLER_THREADS: usize = 4;
++
++/// Formats `host:port` so `ToSocketAddrs` accepts IPv6 literals (`[::1]:3210`).
++fn bind_address(host: &str, port: u16) -> String {
++    if host.contains(':') && !host.starts_with('[') {
++        format!("[{host}]:{port}")
++    } else {
++        format!("{host}:{port}")
++    }
++}
++
++/// Host to show in the startup URL: wildcard binds print `localhost`, IPv6 literals get brackets.
++fn display_host(host: &str) -> (String, bool) {
++    match host {
++        "0.0.0.0" | "::" | "[::]" => ("localhost".to_string(), true),
++        h if h.contains(':') && !h.starts_with('[') => (format!("[{h}]"), false),
++        h => (h.to_string(), false),
++    }
++}
++
+ pub fn run_lan_server(host: &str, port: u16, token: String) -> anyhow::Result<()> {
+     if let Err(err) = crate::auth::harden_config_permissions() {
+         eprintln!("[Startup] Failed to harden config permissions: {err:#}");
+     }
+-    let address = format!("{host}:{port}");
++    let address = bind_address(host, port);
+     let server = Server::http(&address)
+         .map_err(|err| anyhow::anyhow!("Failed to bind HTTP server on {address}: {err}"))?;
+     let runtime = Runtime::new().context("Failed to start async runtime")?;
+     let dist_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+         .join("..")
+         .join("dist");
+ 
+     println!("Codex Switcher web server listening on http://{address}");
+     println!("Serving static files from {}", dist_dir.display());
+-    let display_host = if host == "0.0.0.0" { "localhost" } else { host };
+-    println!("Open: http://{display_host}:{port}/#token={token}");
+-    if host == "0.0.0.0" {
++    let (shown_host, wildcard) = display_host(host);
++    println!("Open: http://{shown_host}:{port}/#token={token}");
++    if wildcard {
+         println!(
+             "Listening on all interfaces — replace localhost with this machine's LAN or tailnet address"
+         );
+     }
+ 
+-    for request in server.incoming_requests() {
+-        if let Err(error) = handle_request(request, &runtime, &dist_dir, &token) {
+-            eprintln!("[web] request failed: {error:#}");
+-        }
++    let workers = spawn_request_handlers(
++        Arc::new(server),
++        Arc::new(runtime),
++        Arc::new(dist_dir),
++        Arc::from(token),
++        HANDLER_THREADS,
++    );
++    for worker in workers {
++        let _ = worker.join();
+     }
+ 
+     Ok(())
+ }
+ 
++/// Starts `count` threads that each pull requests from the shared server queue.
++fn spawn_request_handlers(
++    server: Arc<Server>,
++    runtime: Arc<Runtime>,
++    dist_dir: Arc<PathBuf>,
++    token: Arc<str>,
++    count: usize,
++) -> Vec<JoinHandle<()>> {
++    (0..count)
++        .map(|_| {
++            let (server, runtime, dist_dir, token) = (
++                server.clone(),
++                runtime.clone(),
++                dist_dir.clone(),
++                token.clone(),
++            );
++            std::thread::spawn(move || {
++                for request in server.incoming_requests() {
++                    if let Err(error) = handle_request(request, &runtime, &dist_dir, &token) {
++                        eprintln!("[web] request failed: {error:#}");
++                    }
++                }
++            })
++        })
++        .collect()
++}
++
+ fn handle_request(
+     mut request: Request,
+     runtime: &Runtime,
+     dist_dir: &Path,
+     token: &str,
+ ) -> anyhow::Result<()> {
+     let method = request.method().clone();
+     let url = request.url().to_string();
+ 
+     if method == Method::Get && url == "/api/health" {
+@@ -381,58 +448,70 @@ fn to_json<T>(value: T) -> Result<Value, String>
+ where
+     T: serde::Serialize,
+ {
+     serde_json::to_value(value).map_err(|error| format!("Failed to serialize response: {error}"))
+ }
+ 
+ fn serve_static(request: Request, dist_dir: &Path, url: &str) -> anyhow::Result<()> {
+     let requested = if url == "/" {
+         PathBuf::from("index.html")
+     } else {
+-        sanitize_path(url)?
++        match sanitize_path(url) {
++            Ok(path) => path,
++            Err(_) => return respond_not_found(request),
++        }
+     };
+     let candidate = dist_dir.join(&requested);
+ 
+     if candidate.is_file() {
+         return serve_file(request, candidate);
+     }
+ 
+     if requested.extension().is_some() {
+-        respond_text(
+-            request,
+-            StatusCode(404),
+-            "Not Found",
+-            "text/plain; charset=utf-8",
+-        )?;
+-        return Ok(());
++        return respond_not_found(request);
+     }
+ 
+     serve_file(request, dist_dir.join("index.html"))
+ }
+ 
++fn respond_not_found(request: Request) -> anyhow::Result<()> {
++    respond_text(
++        request,
++        StatusCode(404),
++        "Not Found",
++        "text/plain; charset=utf-8",
++    )
++}
++
+ fn sanitize_path(url: &str) -> anyhow::Result<PathBuf> {
+     let path = url.split('?').next().unwrap_or("/");
+     let raw = path.trim_start_matches('/');
+     let candidate = Path::new(raw);
+ 
+     for component in candidate.components() {
+         match component {
+             Component::Normal(_) => {}
+             _ => anyhow::bail!("Invalid request path"),
+         }
+     }
+ 
+     Ok(candidate.to_path_buf())
+ }
+ 
+ fn serve_file(request: Request, path: PathBuf) -> anyhow::Result<()> {
+-    let data = fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
++    let data = match fs::read(&path) {
++        Ok(data) => data,
++        Err(error) => {
++            eprintln!("[web] failed to read {}: {error}", path.display());
++            return respond_not_found(request);
++        }
++    };
+     let mime = mime_type_for_path(&path);
+     let mut response = Response::from_data(data)
+         .with_header(header("Content-Type", mime)?)
+         .with_header(header("Cache-Control", "no-cache")?);
+     for security_header in static_security_headers() {
+         response.add_header(security_header);
+     }
+     request.respond(response)?;
+     Ok(())
+ }
+@@ -712,34 +791,78 @@ mod tests {
+         let exact = "abcdefgh".repeat(4);
+         assert_eq!(exact.chars().count(), 32);
+         assert!(resolve_web_token(Some(exact)).is_ok());
+         // 32 chars, 7 distinct: rejected.
+         let low = format!("{}{}", "abcdefg".repeat(4), "abcd");
+         assert_eq!(low.chars().count(), 32);
+         assert_eq!(low.chars().collect::<HashSet<_>>().len(), 7);
+         assert!(resolve_web_token(Some(low)).is_err());
+     }
+ 
+-    fn start_test_server() -> (std::sync::Arc<Server>, std::net::SocketAddr) {
+-        let server = std::sync::Arc::new(Server::http("127.0.0.1:0").unwrap());
++    fn start_test_server() -> (Arc<Server>, std::net::SocketAddr) {
++        start_test_server_on(Server::http("127.0.0.1:0").unwrap())
++    }
++
++    /// Runs the production handler pool on `server` with the test token.
++    fn start_test_server_on(server: Server) -> (Arc<Server>, std::net::SocketAddr) {
++        let server = Arc::new(server);
+         let addr = server.server_addr().to_ip().unwrap();
+-        let worker = server.clone();
+-        std::thread::spawn(move || {
+-            let runtime = Runtime::new().unwrap();
+-            let dist = std::env::temp_dir();
+-            for request in worker.incoming_requests() {
+-                let _ = handle_request(request, &runtime, &dist, T);
+-            }
+-        });
++        spawn_request_handlers(
++            server.clone(),
++            Arc::new(Runtime::new().unwrap()),
++            Arc::new(std::env::temp_dir()),
++            Arc::from(T),
++            HANDLER_THREADS,
++        );
+         (server, addr)
+     }
+ 
++    fn stop(server: &Server) {
++        for _ in 0..HANDLER_THREADS {
++            server.unblock();
++        }
++    }
++
++    fn connect(addr: std::net::SocketAddr) -> std::net::TcpStream {
++        let stream = std::net::TcpStream::connect(addr).unwrap();
++        stream
++            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
++            .unwrap();
++        stream
++    }
++
++    /// Reads one chunk and returns its first line (the status line of a response).
++    fn read_status_line(stream: &mut std::net::TcpStream) -> String {
++        let mut buf = [0u8; 4096];
++        let n = stream.read(&mut buf).unwrap_or(0);
++        String::from_utf8_lossy(&buf[..n])
++            .lines()
++            .next()
++            .unwrap_or_default()
++            .to_string()
++    }
++
++    /// Reads until the peer closes (`true`) or the read times out (`false`).
++    fn read_until_close(stream: &mut std::net::TcpStream) -> (String, bool) {
++        let mut out = Vec::new();
++        let mut buf = [0u8; 4096];
++        let closed = loop {
++            match stream.read(&mut buf) {
++                Ok(0) => break true,
++                Ok(n) => out.extend_from_slice(&buf[..n]),
++                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
++                Err(_) => break false,
++            }
++        };
++        (String::from_utf8_lossy(&out).to_string(), closed)
++    }
++
+     fn raw_status(addr: std::net::SocketAddr, request: &str) -> String {
+         use std::io::Write;
+         let mut stream = std::net::TcpStream::connect(addr).unwrap();
+         stream
+             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+             .unwrap();
+         stream.write_all(request.as_bytes()).unwrap();
+         let mut buf = [0u8; 4096];
+         let n = stream.read(&mut buf).unwrap();
+         String::from_utf8_lossy(&buf[..n])
+@@ -756,33 +879,201 @@ mod tests {
+             let first = raw_status(
+                 addr,
+                 &format!(
+                     "POST /api/invoke/list_accounts HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\n\r\n"
+                 ),
+             );
+             assert!(first.contains("401"), "{first}");
+             let second = raw_status(addr, "GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n");
+             assert!(second.contains("200"), "{second}");
+         }
+-        server.unblock();
++        stop(&server);
+     }
+ 
+     #[test]
+     fn error_responses_carry_security_headers() {
+         use std::io::Write;
+         let (server, addr) = start_test_server();
+         let mut stream = std::net::TcpStream::connect(addr).unwrap();
+         stream
+             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+             .unwrap();
+         stream
+             .write_all(b"PUT /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+             .unwrap();
+         let mut text = String::new();
+         stream.read_to_string(&mut text).unwrap();
+         let lower = text.to_ascii_lowercase();
+         assert!(lower.starts_with("http/1.1 405"), "{text}");
+         assert!(lower.contains("content-security-policy:"), "{text}");
+         assert!(lower.contains("x-frame-options: deny"), "{text}");
+-        server.unblock();
++        stop(&server);
++    }
++
++    #[test]
++    fn idle_declared_body_does_not_stall_other_clients() {
++        use std::io::Write;
++        let (server, addr) = start_test_server();
++        // More idle attackers than handler threads: each declares an in-budget body,
++        // sends none and keeps the socket open.
++        let mut idle = Vec::new();
++        for _ in 0..HANDLER_THREADS + 1 {
++            let mut stream = connect(addr);
++            stream
++                .write_all(b"POST /api/invoke/list_accounts HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2000000\r\n\r\n")
++                .unwrap();
++            let status = read_status_line(&mut stream);
++            assert!(status.contains("401"), "{status}");
++            idle.push(stream);
++        }
++        let started = std::time::Instant::now();
++        let health = raw_status(addr, "GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n");
++        assert!(health.contains("200"), "{health}");
++        assert!(
++            started.elapsed() < std::time::Duration::from_secs(3),
++            "health took {:?}",
++            started.elapsed()
++        );
++        drop(idle);
++        stop(&server);
++    }
++
++    #[test]
++    fn oversized_declared_body_closes_connection_instead_of_parsing_it() {
++        use std::io::Write;
++        let (server, addr) = start_test_server();
++        // Above the drain budget the body is skipped; the bytes that follow must not be
++        // parsed as a second request on the same connection.
++        let mut stream = connect(addr);
++        stream
++            .write_all(b"POST /api/invoke/list_accounts HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 20000000\r\n\r\nGET /api/health HTTP/1.1\r\nHost: x\r\n\r\n")
++            .unwrap();
++        let (text, closed) = read_until_close(&mut stream);
++        assert!(text.starts_with("HTTP/1.1 401"), "{text}");
++        assert!(
++            !text.contains("HTTP/1.1 200"),
++            "smuggled request answered: {text}"
++        );
++        assert!(closed, "connection left open after skipped body");
++        let health = raw_status(addr, "GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n");
++        assert!(health.contains("200"), "{health}");
++        stop(&server);
++    }
++
++    #[test]
++    fn partial_body_then_reuse_closes_connection() {
++        use std::io::Write;
++        // Short socket timeout so the stalled drain gives up quickly.
++        let (server, addr) = start_test_server_on(
++            Server::http_with_timeout("127.0.0.1:0", std::time::Duration::from_millis(500))
++                .unwrap(),
++        );
++        let mut stream = connect(addr);
++        stream
++            .write_all(b"POST /api/invoke/list_accounts HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2000\r\n\r\n0123456789")
++            .unwrap();
++        let status = read_status_line(&mut stream);
++        assert!(status.contains("401"), "{status}");
++        // Try to reuse the connection while the declared body is still incomplete.
++        stream
++            .write_all(b"GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n")
++            .unwrap();
++        let (rest, closed) = read_until_close(&mut stream);
++        assert!(
++            !rest.contains("HTTP/1.1"),
++            "answered on a desynced connection: {rest}"
++        );
++        assert!(closed, "connection left open after incomplete body");
++        let health = raw_status(addr, "GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n");
++        assert!(health.contains("200"), "{health}");
++        stop(&server);
++    }
++
++    #[test]
++    fn complete_body_keeps_connection_usable() {
++        use std::io::Write;
++        // Control for the poisoning tests: a fully sent body leaves keep-alive intact.
++        let (server, addr) = start_test_server();
++        let mut stream = connect(addr);
++        let body = "x".repeat(2000);
++        stream
++            .write_all(
++                format!(
++                    "POST /api/invoke/list_accounts HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2000\r\n\r\n{body}"
++                )
++                .as_bytes(),
++            )
++            .unwrap();
++        let status = read_status_line(&mut stream);
++        assert!(status.contains("401"), "{status}");
++        stream
++            .write_all(b"GET /api/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
++            .unwrap();
++        let (rest, _) = read_until_close(&mut stream);
++        assert!(rest.contains("HTTP/1.1 200"), "{rest}");
++        stop(&server);
++    }
++
++    #[test]
++    fn socket_gate_rejects_missing_token_and_wrong_content_type() {
++        let (server, addr) = start_test_server();
++        let no_token = raw_status(
++            addr,
++            "POST /api/invoke/list_accounts HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
++        );
++        assert!(no_token.contains("401"), "{no_token}");
++        let text_plain = raw_status(
++            addr,
++            &format!(
++                "POST /api/invoke/list_accounts HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {T}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}"
++            ),
++        );
++        assert!(text_plain.contains("415"), "{text_plain}");
++        stop(&server);
++    }
++
++    #[test]
++    fn invalid_static_path_is_404_with_security_headers() {
++        use std::io::Write;
++        let (server, addr) = start_test_server();
++        let mut stream = connect(addr);
++        stream
++            .write_all(b"GET /a/../b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
++            .unwrap();
++        let (text, _) = read_until_close(&mut stream);
++        let lower = text.to_ascii_lowercase();
++        assert!(lower.starts_with("http/1.1 404"), "{text}");
++        assert!(lower.contains("content-security-policy:"), "{text}");
++        assert!(lower.contains("x-content-type-options: nosniff"), "{text}");
++        stop(&server);
++    }
++
++    #[test]
++    fn env_token_charset_is_restricted_and_not_echoed() {
++        let base = "abcdefghijABCDEFGHIJ0123456789";
++        for bad in ["+", "&", "#", "%", " ", "\n", "/", "=", "é"] {
++            let value = format!("{base}{bad}xyz");
++            let err = resolve_web_token(Some(value.clone()))
++                .unwrap_err()
++                .to_string();
++            assert!(err.contains("may only contain"), "{bad:?}: {err}");
++            assert!(!err.contains(base), "error echoes the token: {err}");
++        }
++        assert!(resolve_web_token(Some(format!("{base}.-_~"))).is_ok());
++    }
++
++    #[test]
++    fn startup_url_host_formatting() {
++        assert_eq!(display_host("0.0.0.0"), ("localhost".to_string(), true));
++        assert_eq!(display_host("::"), ("localhost".to_string(), true));
++        assert_eq!(display_host("::1"), ("[::1]".to_string(), false));
++        assert_eq!(display_host("fd7a::5"), ("[fd7a::5]".to_string(), false));
++        assert_eq!(display_host("127.0.0.1"), ("127.0.0.1".to_string(), false));
++        assert_eq!(
++            display_host("mybox.local"),
++            ("mybox.local".to_string(), false)
++        );
++        assert_eq!(bind_address("::", 3210), "[::]:3210");
++        assert_eq!(bind_address("[::1]", 3210), "[::1]:3210");
++        assert_eq!(bind_address("0.0.0.0", 3210), "0.0.0.0:3210");
+     }
+ }
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/client.rs b/src-tauri/vendor/tiny_http-0.12.0/src/client.rs
+index 68bbd46..28973aa 100644
+--- a/src-tauri/vendor/tiny_http-0.12.0/src/client.rs
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/client.rs
+@@ -1,46 +1,73 @@
+ use ascii::AsciiString;
+ 
+ use std::io::Error as IoError;
+ use std::io::Result as IoResult;
+ use std::io::{BufReader, BufWriter, ErrorKind, Read};
+ 
+ use std::net::SocketAddr;
+ use std::str::FromStr;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
+ 
+ use crate::common::{HTTPVersion, Method};
+ use crate::util::RefinedTcpStream;
+ use crate::util::{SequentialReader, SequentialReaderBuilder, SequentialWriterBuilder};
+ use crate::Request;
+ 
++/// codex-switcher patch: socket reader that refuses to read once the connection is
++/// poisoned (a request body was not fully consumed), so leftover body bytes are never
++/// parsed as the next request. `ClientConnection` then ends and the socket closes.
++struct GuardedReader<R> {
++    inner: R,
++    poison: Arc<AtomicBool>,
++}
++
++impl<R: Read> Read for GuardedReader<R> {
++    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
++        if self.poison.load(Ordering::SeqCst) {
++            return Err(IoError::new(
++                ErrorKind::ConnectionAborted,
++                "previous request body was not fully consumed",
++            ));
++        }
++        self.inner.read(buf)
++    }
++}
++
++type ConnReader = GuardedReader<BufReader<RefinedTcpStream>>;
++
+ /// A ClientConnection is an object that will store a socket to a client
+ /// and return Request objects.
+ pub struct ClientConnection {
+     // address of the client
+     remote_addr: IoResult<Option<SocketAddr>>,
+ 
+     // sequence of Readers to the stream, so that the data is not read in
+     //  the wrong order
+-    source: SequentialReaderBuilder<BufReader<RefinedTcpStream>>,
++    source: SequentialReaderBuilder<ConnReader>,
+ 
+     // sequence of Writers to the stream, to avoid writing response #2 before
+     //  response #1
+     sink: SequentialWriterBuilder<BufWriter<RefinedTcpStream>>,
+ 
+     // Reader to read the next header from
+-    next_header_source: SequentialReader<BufReader<RefinedTcpStream>>,
++    next_header_source: SequentialReader<ConnReader>,
+ 
+     // set to true if we know that the previous request is the last one
+     no_more_requests: bool,
+ 
+     // true if the connection goes through SSL
+     secure: bool,
++
++    // codex-switcher patch: shared with each request's body reader; see GuardedReader
++    poison: Arc<AtomicBool>,
+ }
+ 
+ /// Error that can happen when reading a request.
+ #[derive(Debug)]
+ enum ReadError {
+     WrongRequestLine,
+     WrongHeader(HTTPVersion),
+     /// the client sent an unrecognized `Expect` header
+     ExpectationFailed(HTTPVersion),
+     ReadIoError(IoError),
+@@ -48,30 +75,35 @@ enum ReadError {
+ 
+ impl ClientConnection {
+     /// Creates a new `ClientConnection` that takes ownership of the `TcpStream`.
+     pub fn new(
+         write_socket: RefinedTcpStream,
+         mut read_socket: RefinedTcpStream,
+     ) -> ClientConnection {
+         let remote_addr = read_socket.peer_addr();
+         let secure = read_socket.secure();
+ 
+-        let mut source = SequentialReaderBuilder::new(BufReader::with_capacity(1024, read_socket));
++        let poison = Arc::new(AtomicBool::new(false));
++        let mut source = SequentialReaderBuilder::new(GuardedReader {
++            inner: BufReader::with_capacity(1024, read_socket),
++            poison: poison.clone(),
++        });
+         let first_header = source.next().unwrap();
+ 
+         ClientConnection {
+             source,
+             sink: SequentialWriterBuilder::new(BufWriter::with_capacity(1024, write_socket)),
+             remote_addr,
+             next_header_source: first_header,
+             no_more_requests: false,
+             secure,
++            poison,
+         }
+     }
+ 
+     /// true if the connection is HTTPS
+     pub fn secure(&self) -> bool {
+         self.secure
+     }
+ 
+     /// Reads the next line from self.next_header_source.
+     ///
+@@ -146,20 +178,21 @@ impl ClientConnection {
+         // building the next reader
+         let request = crate::request::new_request(
+             self.secure,
+             method,
+             path,
+             version.clone(),
+             headers,
+             *self.remote_addr.as_ref().unwrap(),
+             data_source,
+             writer,
++            self.poison.clone(),
+         )
+         .map_err(|e| {
+             use crate::request;
+             match e {
+                 request::RequestCreationError::CreationIoError(e) => ReadError::ReadIoError(e),
+                 request::RequestCreationError::ExpectationFailed => {
+                     ReadError::ExpectationFailed(version)
+                 }
+             }
+         })?;
+@@ -252,20 +285,26 @@ impl Iterator for ClientConnection {
+                 Some(ref val) if val.contains("upgrade") => self.no_more_requests = true,
+                 Some(ref val)
+                     if !val.contains("keep-alive") && *rq.http_version() == HTTPVersion(1, 0) =>
+                 {
+                     self.no_more_requests = true
+                 }
+                 None if *rq.http_version() == HTTPVersion(1, 0) => self.no_more_requests = true,
+                 _ => (),
+             };
+ 
++            // codex-switcher patch: an unread chunked body is never drained, so its
++            // leftover bytes would be parsed as the next request. Close after this one.
++            if rq.headers().iter().any(|h| h.field.equiv("Transfer-Encoding")) {
++                self.no_more_requests = true;
++            }
++
+             // returning the request
+             return Some(rq);
+         }
+     }
+ }
+ 
+ /// Parses a "HTTP/1.1" string.
+ fn parse_http_version(version: &str) -> Result<HTTPVersion, ReadError> {
+     let (major, minor) = match version {
+         "HTTP/0.9" => (0, 9),
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/connection.rs b/src-tauri/vendor/tiny_http-0.12.0/src/connection.rs
+index 6d161cd..9d96c51 100644
+--- a/src-tauri/vendor/tiny_http-0.12.0/src/connection.rs
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/connection.rs
+@@ -88,20 +88,35 @@ impl Connection {
+     }
+ 
+     pub(crate) fn shutdown(&self, how: Shutdown) -> std::io::Result<()> {
+         match self {
+             Self::Tcp(s) => s.shutdown(how),
+             #[cfg(unix)]
+             Self::Unix(s) => s.shutdown(how),
+         }
+     }
+ 
++    /// codex-switcher patch: bound blocking reads and writes on accepted sockets.
++    pub(crate) fn set_timeouts(&self, timeout: Option<std::time::Duration>) {
++        match self {
++            Self::Tcp(s) => {
++                let _ = s.set_read_timeout(timeout);
++                let _ = s.set_write_timeout(timeout);
++            }
++            #[cfg(unix)]
++            Self::Unix(s) => {
++                let _ = s.set_read_timeout(timeout);
++                let _ = s.set_write_timeout(timeout);
++            }
++        }
++    }
++
+     pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
+         match self {
+             Self::Tcp(s) => s.try_clone().map(Self::from),
+             #[cfg(unix)]
+             Self::Unix(s) => s.try_clone().map(Self::from),
+         }
+     }
+ }
+ impl From<TcpStream> for Connection {
+     fn from(s: TcpStream) -> Self {
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/lib.rs b/src-tauri/vendor/tiny_http-0.12.0/src/lib.rs
+index b65697c..0b6f3d2 100644
+--- a/src-tauri/vendor/tiny_http-0.12.0/src/lib.rs
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/lib.rs
+@@ -120,20 +120,23 @@ pub use test::TestRequest;
+ 
+ mod client;
+ mod common;
+ mod connection;
+ mod request;
+ mod response;
+ mod ssl;
+ mod test;
+ mod util;
+ 
++/// codex-switcher patch: read/write timeout applied to every accepted socket.
++pub const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
++
+ /// The main class of this library.
+ ///
+ /// Destroying this object will immediately close the listening socket and the reading
+ ///  part of all the client's connections. Requests that have already been returned by
+ ///  the `recv()` function will not close and the responses will be transferred to the client.
+ pub struct Server {
+     // should be false as long as the server exists
+     // when set to true, all the subtasks will close within a few hundreds ms
+     close: Arc<AtomicBool>,
+ 
+@@ -196,20 +199,33 @@ impl Server {
+     pub fn http<A>(addr: A) -> Result<Server, Box<dyn Error + Send + Sync + 'static>>
+     where
+         A: ToSocketAddrs,
+     {
+         Server::new(ServerConfig {
+             addr: ConfigListenAddr::from_socket_addrs(addr)?,
+             ssl: None,
+         })
+     }
+ 
++    /// codex-switcher patch: like `http`, with an explicit read/write timeout for
++    /// accepted sockets instead of `DEFAULT_SOCKET_TIMEOUT`.
++    pub fn http_with_timeout<A>(
++        addr: A,
++        timeout: Duration,
++    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>>
++    where
++        A: ToSocketAddrs,
++    {
++        let listener = ConfigListenAddr::from_socket_addrs(addr)?.bind()?;
++        Self::from_listener_with_timeout(listener, None, timeout)
++    }
++
+     /// Shortcut for an HTTPS server on a specific address.
+     #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
+     #[inline]
+     pub fn https<A>(
+         addr: A,
+         config: SslConfig,
+     ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>>
+     where
+         A: ToSocketAddrs,
+     {
+@@ -237,20 +253,29 @@ impl Server {
+         Self::from_listener(listener, config.ssl)
+     }
+ 
+     /// Builds a new server using the specified TCP listener.
+     ///
+     /// This is useful if you've constructed TcpListener using some less usual method
+     /// such as from systemd. For other cases, you probably want the `new()` function.
+     pub fn from_listener<L: Into<Listener>>(
+         listener: L,
+         ssl_config: Option<SslConfig>,
++    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
++        Self::from_listener_with_timeout(listener, ssl_config, DEFAULT_SOCKET_TIMEOUT)
++    }
++
++    /// codex-switcher patch: `from_listener` with an explicit socket read/write timeout.
++    pub fn from_listener_with_timeout<L: Into<Listener>>(
++        listener: L,
++        ssl_config: Option<SslConfig>,
++        socket_timeout: Duration,
+     ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
+         let listener = listener.into();
+         // building the "close" variable
+         let close_trigger = Arc::new(AtomicBool::new(false));
+ 
+         // building the TcpListener
+         let (server, local_addr) = {
+             let local_addr = listener.local_addr()?;
+             log::debug!("Server listening on {}", local_addr);
+             (listener, local_addr)
+@@ -288,20 +313,24 @@ impl Server {
+         let inside_close_trigger = close_trigger.clone();
+         let inside_messages = messages.clone();
+         thread::spawn(move || {
+             // a tasks pool is used to dispatch the connections into threads
+             let tasks_pool = util::TaskPool::new();
+ 
+             log::debug!("Running accept thread");
+             while !inside_close_trigger.load(Relaxed) {
+                 let new_client = match server.accept() {
+                     Ok((sock, _)) => {
++                        // codex-switcher patch: bound blocking reads/writes so an idle
++                        // client cannot stall a thread forever (header read, body read,
++                        // body drain on drop, or response write).
++                        sock.set_timeouts(Some(socket_timeout));
+                         use util::RefinedTcpStream;
+                         let (read_closable, write_closable) = match ssl {
+                             None => RefinedTcpStream::new(sock),
+                             #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
+                             Some(ref ssl) => {
+                                 // trying to apply SSL over the connection
+                                 // if an error occurs, we just close the socket and resume listening
+                                 let sock = match ssl.accept(sock) {
+                                     Ok(s) => s,
+                                     Err(_) => continue,
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/request.rs b/src-tauri/vendor/tiny_http-0.12.0/src/request.rs
+index 531d6aa..20cfac1 100644
+--- a/src-tauri/vendor/tiny_http-0.12.0/src/request.rs
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/request.rs
+@@ -1,18 +1,20 @@
+ use std::io::Error as IoError;
+ use std::io::{self, Cursor, ErrorKind, Read, Write};
+ 
+ use std::fmt;
+ use std::net::SocketAddr;
+ use std::str::FromStr;
+ 
++use std::sync::atomic::AtomicBool;
+ use std::sync::mpsc::Sender;
++use std::sync::Arc;
+ 
+ use crate::util::{EqualReader, FusedReader};
+ use crate::{HTTPVersion, Header, Method, Response, StatusCode};
+ use chunked_transfer::Decoder;
+ 
+ /// Represents an HTTP request made by a client.
+ ///
+ /// A `Request` object is what is produced by the server, and is your what
+ /// your code must analyse and answer.
+ ///
+@@ -128,20 +130,21 @@ impl From<IoError> for RequestCreationError {
+ #[allow(clippy::too_many_arguments)]
+ pub fn new_request<R, W>(
+     secure: bool,
+     method: Method,
+     path: String,
+     version: HTTPVersion,
+     headers: Vec<Header>,
+     remote_addr: Option<SocketAddr>,
+     mut source_data: R,
+     writer: W,
++    poison: Arc<AtomicBool>,
+ ) -> Result<Request, RequestCreationError>
+ where
+     R: Read + Send + 'static,
+     W: Write + Send + 'static,
+ {
+     // finding the transfer-encoding header
+     let transfer_encoding = headers
+         .iter()
+         .find(|h: &&Header| h.field.equiv("Transfer-Encoding"))
+         .map(|h| h.value.clone());
+@@ -205,21 +208,21 @@ where
+                     let info = "Connection has been closed before we received enough data";
+                     let err = IoError::new(ErrorKind::ConnectionAborted, info);
+                     return Err(RequestCreationError::CreationIoError(err));
+                 }
+ 
+                 offset += read;
+             }
+ 
+             Box::new(Cursor::new(buffer)) as Box<dyn Read + Send + 'static>
+         } else {
+-            let (data_reader, _) = EqualReader::new(source_data, content_length); // TODO:
++            let (data_reader, _) = EqualReader::new(source_data, content_length, poison); // TODO:
+             Box::new(FusedReader::new(data_reader)) as Box<dyn Read + Send + 'static>
+         }
+     } else if transfer_encoding.is_some() {
+         // if a transfer-encoding was specified, then "chunked" is ALWAYS applied
+         // over the message (RFC2616 #3.6)
+         Box::new(FusedReader::new(Decoder::new(source_data))) as Box<dyn Read + Send + 'static>
+     } else {
+         // if we have neither a Content-Length nor a Transfer-Encoding,
+         // assuming that we have no data
+         // TODO: could also be multipart/byteranges
+@@ -487,20 +490,32 @@ impl fmt::Debug for Request {
+ 
+ impl Drop for Request {
+     fn drop(&mut self) {
+         if self.response_writer.is_some() {
+             let response = Response::empty(500);
+             let _ = self.respond_impl(response); // ignoring any potential error
+             if let Some(sender) = self.notify_when_responded.take() {
+                 sender.send(()).unwrap();
+             }
+         }
++        // codex-switcher patch: dropping a body reader drains whatever the handler did
++        // not read, which can block on a slow or idle client for up to the drain
++        // deadline. Do that off the caller's (handler) thread so one client cannot
++        // occupy it; the connection's own thread waits for the drain as before.
++        if self.body_length.map_or(false, |len| len > 0) {
++            if let Some(reader) = self.data_reader.take() {
++                // If the spawn fails the closure (and the reader) is dropped inline.
++                let _ = std::thread::Builder::new()
++                    .name("tiny-http-drain".into())
++                    .spawn(move || drop(reader));
++            }
++        }
+     }
+ }
+ 
+ /// Dummy trait that regroups the `Read` and `Write` traits.
+ ///
+ /// Automatically implemented on all types that implement both `Read` and `Write`.
+ pub trait ReadWrite: Read + Write {}
+ impl<T> ReadWrite for T where T: Read + Write {}
+ 
+ #[cfg(test)]
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/test.rs b/src-tauri/vendor/tiny_http-0.12.0/src/test.rs
+index 996f025..3ecbc0c 100644
+--- a/src-tauri/vendor/tiny_http-0.12.0/src/test.rs
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/test.rs
+@@ -66,20 +66,21 @@ impl From<TestRequest> for Request {
+         }
+         new_request(
+             mock.secure,
+             mock.method,
+             mock.path,
+             mock.http_version,
+             mock.headers,
+             Some(mock.remote_addr),
+             mock.body.as_bytes(),
+             std::io::sink(),
++            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+         )
+         .unwrap()
+     }
+ }
+ 
+ impl Default for TestRequest {
+     fn default() -> Self {
+         TestRequest {
+             body: "",
+             remote_addr: "127.0.0.1:23456".parse().unwrap(),
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/util/equal_reader.rs b/src-tauri/vendor/tiny_http-0.12.0/src/util/equal_reader.rs
+index cbc35aa..133f65b 100644
+--- a/src-tauri/vendor/tiny_http-0.12.0/src/util/equal_reader.rs
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/util/equal_reader.rs
+@@ -1,40 +1,51 @@
+ use std::io::Read;
+ use std::io::Result as IoResult;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::mpsc::channel;
+ use std::sync::mpsc::{Receiver, Sender};
++use std::sync::Arc;
++use std::time::{Duration, Instant};
+ 
+ /// A `Reader` that reads exactly the number of bytes from a sub-reader.
+ ///
+ /// If the limit is reached, it returns EOF. If the limit is not reached
+ /// when the destructor is called, the remaining bytes will be read and
+ /// thrown away.
+ pub struct EqualReader<R>
+ where
+     R: Read,
+ {
+     reader: R,
+     size: usize,
+     last_read_signal: Sender<IoResult<()>>,
++    // codex-switcher patch: set when the body is not fully consumed, so the owning
++    // connection stops parsing further requests from a desynchronized stream.
++    poison: Arc<AtomicBool>,
+ }
+ 
+ impl<R> EqualReader<R>
+ where
+     R: Read,
+ {
+-    pub fn new(reader: R, size: usize) -> (EqualReader<R>, Receiver<IoResult<()>>) {
++    pub fn new(
++        reader: R,
++        size: usize,
++        poison: Arc<AtomicBool>,
++    ) -> (EqualReader<R>, Receiver<IoResult<()>>) {
+         let (tx, rx) = channel();
+ 
+         let r = EqualReader {
+             reader,
+             size,
+             last_read_signal: tx,
++            poison,
+         };
+ 
+         (r, rx)
+     }
+ }
+ 
+ impl<R> Read for EqualReader<R>
+ where
+     R: Read,
+ {
+@@ -59,89 +70,127 @@ where
+     }
+ }
+ 
+ impl<R> Drop for EqualReader<R>
+ where
+     R: Read,
+ {
+     fn drop(&mut self) {
+         // codex-switcher patch: the original allocated `vec![0; remaining]` where
+         // `remaining` is the client-declared Content-Length, so one request with a
+-        // huge header aborted the process. Drain through a fixed buffer instead and
+-        // give up after a budget (the connection then desyncs and is dropped by the
+-        // parser, which is preferable to unbounded work).
++        // huge header aborted the process. Drain through a fixed buffer instead, give
++        // up after a byte budget or a time budget, and on give-up (or read error/EOF)
++        // poison the connection so the leftover bytes are never parsed as a request.
++        // Socket read timeouts (lib.rs) bound each individual read.
+         const DRAIN_BUF: usize = 8 * 1024;
+         const DRAIN_BUDGET: usize = 16 * 1024 * 1024;
++        const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+ 
+-        // A declared body larger than the budget is not drained at all: reading it
+-        // would block the single handler thread on a client that never sends it.
+-        let mut remaining_to_read = if self.size > DRAIN_BUDGET {
+-            0
+-        } else {
+-            self.size
+-        };
+-        let mut drained = 0usize;
++        if self.size == 0 {
++            return;
++        }
++        // A declared body larger than the budget is not drained at all.
++        if self.size > DRAIN_BUDGET {
++            self.poison.store(true, Ordering::SeqCst);
++            return;
++        }
++
++        let deadline = Instant::now() + DRAIN_DEADLINE;
+         let mut buf = [0u8; DRAIN_BUF];
+ 
+-        while remaining_to_read > 0 && drained < DRAIN_BUDGET {
+-            let want = remaining_to_read.min(DRAIN_BUF);
++        while self.size > 0 {
++            if Instant::now() >= deadline {
++                break;
++            }
++            let want = self.size.min(DRAIN_BUF);
+ 
+             match self.reader.read(&mut buf[..want]) {
+                 Err(e) => {
+                     self.last_read_signal.send(Err(e)).ok();
+                     break;
+                 }
+                 Ok(0) => {
+                     self.last_read_signal.send(Ok(())).ok();
+                     break;
+                 }
+                 Ok(other) => {
+-                    remaining_to_read -= other;
+-                    drained += other;
++                    self.size -= other;
+                 }
+             }
+         }
++
++        // Runs before the inner reader is dropped (and handed to the next request
++        // reader), so the connection sees the flag before it can read again.
++        if self.size > 0 {
++            self.poison.store(true, Ordering::SeqCst);
++        }
+     }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::EqualReader;
+     use std::io::Read;
++    use std::sync::atomic::{AtomicBool, Ordering};
++    use std::sync::Arc;
++
++    fn flag() -> Arc<AtomicBool> {
++        Arc::new(AtomicBool::new(false))
++    }
++
++    #[test]
++    fn poisons_only_when_body_not_fully_consumed() {
++        use std::io::Cursor;
++
++        // Fully drained on drop: not poisoned.
++        let poison = flag();
++        drop(EqualReader::new(Cursor::new(vec![1u8; 4000]), 4000, poison.clone()));
++        assert!(!poison.load(Ordering::SeqCst));
++
++        // Stream ends before the declared length: poisoned.
++        let poison = flag();
++        drop(EqualReader::new(Cursor::new(vec![1u8; 10]), 4000, poison.clone()));
++        assert!(poison.load(Ordering::SeqCst));
++
++        // Declared length above the drain budget: poisoned without reading.
++        let poison = flag();
++        drop(EqualReader::new(Cursor::new(Vec::new()), usize::MAX, poison.clone()));
++        assert!(poison.load(Ordering::SeqCst));
++    }
+ 
+     #[test]
+     fn test_limit() {
+         use std::io::Cursor;
+ 
+         let mut org_reader = Cursor::new("hello world".to_string().into_bytes());
+ 
+         {
+-            let (mut equal_reader, _) = EqualReader::new(org_reader.by_ref(), 5);
++            let (mut equal_reader, _) = EqualReader::new(org_reader.by_ref(), 5, flag());
+ 
+             let mut string = String::new();
+             equal_reader.read_to_string(&mut string).unwrap();
+             assert_eq!(string, "hello");
+         }
+ 
+         let mut string = String::new();
+         org_reader.read_to_string(&mut string).unwrap();
+         assert_eq!(string, " world");
+     }
+ 
+     #[test]
+     fn test_not_enough() {
+         use std::io::Cursor;
+ 
+         let mut org_reader = Cursor::new("hello world".to_string().into_bytes());
+ 
+         {
+-            let (mut equal_reader, _) = EqualReader::new(org_reader.by_ref(), 5);
++            let (mut equal_reader, _) = EqualReader::new(org_reader.by_ref(), 5, flag());
+ 
+             let mut vec = [0];
+             equal_reader.read_exact(&mut vec).unwrap();
+             assert_eq!(vec[0], b'h');
+         }
+ 
+         let mut string = String::new();
+         org_reader.read_to_string(&mut string).unwrap();
+         assert_eq!(string, " world");
+     }

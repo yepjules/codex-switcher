@@ -1,0 +1,4994 @@
+# Review package: 266c8d9..HEAD
+
+## Commits
+d488f54 fix: vendor tiny_http to bound request drain, add headers to text responses, run KDF off the async pool
+
+## Files changed
+ src-tauri/Cargo.lock                               |   2 -
+ src-tauri/Cargo.toml                               |   3 +
+ src-tauri/src/commands/account.rs                  |  64 ++-
+ src-tauri/src/web.rs                               |  91 +++-
+ src-tauri/vendor/tiny_http-0.12.0/.gitattributes   |  22 +
+ .../tiny_http-0.12.0/.github/workflows/ci.yaml     |  64 +++
+ src-tauri/vendor/tiny_http-0.12.0/.gitignore       |   3 +
+ src-tauri/vendor/tiny_http-0.12.0/CHANGELOG.md     | 172 ++++++
+ src-tauri/vendor/tiny_http-0.12.0/Cargo.toml       |  82 +++
+ src-tauri/vendor/tiny_http-0.12.0/Cargo.toml.orig  |  37 ++
+ src-tauri/vendor/tiny_http-0.12.0/LICENSE-APACHE   | 201 ++++++++
+ src-tauri/vendor/tiny_http-0.12.0/LICENSE-MIT      |  25 +
+ src-tauri/vendor/tiny_http-0.12.0/README.md        | 108 ++++
+ src-tauri/vendor/tiny_http-0.12.0/src/client.rs    | 309 +++++++++++
+ src-tauri/vendor/tiny_http-0.12.0/src/common.rs    | 440 ++++++++++++++++
+ .../vendor/tiny_http-0.12.0/src/connection.rs      | 194 +++++++
+ src-tauri/vendor/tiny_http-0.12.0/src/lib.rs       | 447 ++++++++++++++++
+ src-tauri/vendor/tiny_http-0.12.0/src/request.rs   | 518 +++++++++++++++++++
+ src-tauri/vendor/tiny_http-0.12.0/src/response.rs  | 574 +++++++++++++++++++++
+ src-tauri/vendor/tiny_http-0.12.0/src/ssl.rs       |  20 +
+ .../vendor/tiny_http-0.12.0/src/ssl/openssl.rs     | 110 ++++
+ .../vendor/tiny_http-0.12.0/src/ssl/rustls.rs      | 120 +++++
+ src-tauri/vendor/tiny_http-0.12.0/src/test.rs      | 127 +++++
+ .../tiny_http-0.12.0/src/util/custom_stream.rs     |  39 ++
+ .../tiny_http-0.12.0/src/util/equal_reader.rs      | 148 ++++++
+ .../tiny_http-0.12.0/src/util/fused_reader.rs      |  48 ++
+ .../tiny_http-0.12.0/src/util/messages_queue.rs    |  96 ++++
+ src-tauri/vendor/tiny_http-0.12.0/src/util/mod.rs  |  64 +++
+ .../src/util/refined_tcp_stream.rs                 | 152 ++++++
+ .../vendor/tiny_http-0.12.0/src/util/sequential.rs | 174 +++++++
+ .../vendor/tiny_http-0.12.0/src/util/task_pool.rs  | 137 +++++
+ 31 files changed, 4573 insertions(+), 18 deletions(-)
+
+## Diff
+diff --git a/src-tauri/Cargo.lock b/src-tauri/Cargo.lock
+index 801828c..47294ac 100644
+--- a/src-tauri/Cargo.lock
++++ b/src-tauri/Cargo.lock
+@@ -4748,22 +4748,20 @@ version = "0.2.27"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2e70e4c5a0e0a8a4823ad65dfe1a6930e4f4d756dcd9dd7939022b5e8c501215"
+ dependencies = [
+  "num-conv",
+  "time-core",
+ ]
+ 
+ [[package]]
+ name = "tiny_http"
+ version = "0.12.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82"
+ dependencies = [
+  "ascii",
+  "chunked_transfer",
+  "httpdate",
+  "log",
+ ]
+ 
+ [[package]]
+ name = "tinystr"
+ version = "0.8.2"
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 0121e2a..81eaf67 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -44,10 +44,13 @@ subtle = "2"
+ [target.'cfg(target_os = "macos")'.dependencies]
+ plist = "1"
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading"] }
+ 
+ [patch.crates-io]
+ # Temporary backport of tray-icon PR #365: macOS 27 can swallow left-clicks while an NSMenu stays attached.
+ # Remove this entry and vendor/tray-icon-0.21.3 once Tauri resolves to tray-icon >= 0.25.1 (or another release containing that fix), then refresh Cargo.lock.
+ tray-icon = { path = "vendor/tray-icon-0.21.3" }
++# Local patch of tiny_http 0.12.0: EqualReader::drop allocated a buffer sized by the client-declared Content-Length, so one unauthenticated request with a huge value aborted the process (it also affects the OAuth callback server).
++# Remove this entry and vendor/tiny_http-0.12.0 once an upstream tiny_http release bounds that drain, then refresh Cargo.lock.
++tiny_http = { path = "vendor/tiny_http-0.12.0" }
+diff --git a/src-tauri/src/commands/account.rs b/src-tauri/src/commands/account.rs
+index ee7afd0..13b9260 100644
+--- a/src-tauri/src/commands/account.rs
++++ b/src-tauri/src/commands/account.rs
+@@ -273,57 +273,78 @@ pub async fn import_accounts_slim_text(payload: String) -> Result<ImportAccounts
+ }
+ 
+ /// Export full account config as an encrypted file.
+ #[tauri::command]
+ pub async fn export_accounts_full_encrypted_file(
+     path: String,
+     passphrase: String,
+ ) -> Result<(), String> {
+     validate_new_passphrase(&passphrase).map_err(|e| e.to_string())?;
+     let store = load_accounts().map_err(|e| e.to_string())?;
+-    let encrypted =
+-        encode_full_v2(&store, &passphrase, FULL_KDF_ITERATIONS_V2).map_err(|e| e.to_string())?;
++    let encrypted = encode_full_v2_blocking(store, passphrase).await?;
+     write_encrypted_file(&path, &encrypted).map_err(|e| e.to_string())?;
+     Ok(())
+ }
+ 
+ /// Export full account config as encrypted bytes for browser clients.
+ pub async fn export_accounts_full_encrypted_bytes(passphrase: String) -> Result<Vec<u8>, String> {
+     validate_new_passphrase(&passphrase).map_err(|e| e.to_string())?;
+     let store = load_accounts().map_err(|e| e.to_string())?;
+-    encode_full_v2(&store, &passphrase, FULL_KDF_ITERATIONS_V2).map_err(|e| e.to_string())
++    encode_full_v2_blocking(store, passphrase).await
++}
++
++/// PBKDF2 at 600k iterations is CPU-heavy; keep it off the async worker threads.
++async fn encode_full_v2_blocking(
++    store: AccountsStore,
++    passphrase: String,
++) -> Result<Vec<u8>, String> {
++    tokio::task::spawn_blocking(move || encode_full_v2(&store, &passphrase, FULL_KDF_ITERATIONS_V2))
++        .await
++        .map_err(|e| format!("Backup encryption task failed: {e}"))?
++        .map_err(|e| e.to_string())
++}
++
++/// Key derivation and decryption run on the blocking pool for the same reason.
++async fn decode_full_blocking(
++    bytes: Vec<u8>,
++    passphrase: Option<String>,
++) -> Result<AccountsStore, String> {
++    tokio::task::spawn_blocking(move || decode_full(&bytes, passphrase.as_deref()))
++        .await
++        .map_err(|e| format!("Backup decryption task failed: {e}"))?
++        .map_err(|e| e.to_string())
+ }
+ 
+ /// Import full account config from an encrypted file, skipping existing accounts.
+ #[tauri::command]
+ pub async fn import_accounts_full_encrypted_file(
+     path: String,
+     passphrase: Option<String>,
+ ) -> Result<ImportAccountsSummary, String> {
+     let encrypted = read_encrypted_file(&path).map_err(|e| e.to_string())?;
+-    let imported = decode_full(&encrypted, passphrase.as_deref()).map_err(|e| e.to_string())?;
++    let imported = decode_full_blocking(encrypted, passphrase).await?;
+     validate_imported_store(&imported).map_err(|e| e.to_string())?;
+ 
+     mutate_accounts(|current| {
+         let (merged, summary) = merge_accounts_store(std::mem::take(current), imported);
+         *current = merged;
+         Ok(summary)
+     })
+     .map_err(|e| e.to_string())
+ }
+ 
+ /// Import full account config from encrypted bytes uploaded through the browser UI.
+ pub async fn import_accounts_full_encrypted_bytes(
+     bytes: Vec<u8>,
+     passphrase: Option<String>,
+ ) -> Result<ImportAccountsSummary, String> {
+-    let imported = decode_full(&bytes, passphrase.as_deref()).map_err(|e| e.to_string())?;
++    let imported = decode_full_blocking(bytes, passphrase).await?;
+     validate_imported_store(&imported).map_err(|e| e.to_string())?;
+ 
+     mutate_accounts(|current| {
+         let (merged, summary) = merge_accounts_store(std::mem::take(current), imported);
+         *current = merged;
+         Ok(summary)
+     })
+     .map_err(|e| e.to_string())
+ }
+ 
+@@ -989,52 +1010,67 @@ mod backup_tests {
+         for len in 45..=49 {
+             let msg = err_text(decode_full(&v2[..len], Some(PASS)));
+             assert!(msg.contains("invalid or truncated"), "{len}: {msg}");
+         }
+         let v1 = v1_blob(&api_key_store("legacy"));
+         for len in 0..=50usize.min(v1.len()) {
+             assert!(decode_full(&v1[..len], Some(PASS)).is_err(), "v1 len {len}");
+         }
+     }
+ 
+-    #[tokio::test(flavor = "current_thread")]
+-    async fn imports_run_under_store_lock_without_deadlock() {
+-        let home = TestHome::new();
++    /// The body runs on its own thread (with its own TestHome and runtime) so a
++    /// sync-lock deadlock fails the test via `recv_timeout` instead of hanging it.
++    #[test]
++    fn imports_run_under_store_lock_without_deadlock() {
++        let (tx, rx) = std::sync::mpsc::channel();
++        std::thread::spawn(move || {
++            let outcome = std::panic::catch_unwind(imports_body);
++            let _ = tx.send(outcome.map_err(|_| "import body panicked".to_string()));
++        });
++        match rx.recv_timeout(Duration::from_secs(60)) {
++            Ok(Ok(())) => {}
++            Ok(Err(message)) => panic!("{message}"),
++            Err(_) => panic!("deadlock: imports did not finish in time"),
++        }
++    }
++
++    fn imports_body() {
++        let _home = TestHome::new();
+         crate::auth::seed_accounts_for_test(&api_key_store("seed")).unwrap();
+ 
+         let bytes_blob = v2_blob("imported-bytes");
+         let file_blob = v2_blob("imported-file");
+         let file_path = crate::auth::test_support::home_dir()
+             .unwrap()
+             .join("backup-file.bin");
+         fs::write(&file_path, &file_blob).unwrap();
+         let slim = encode_slim_payload_from_store(&api_key_store("imported-slim")).unwrap();
+ 
+-        let work = async {
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        let (a, b, c, again) = runtime.block_on(async {
+             let a =
+                 import_accounts_full_encrypted_bytes(bytes_blob.clone(), Some(PASS.to_string()))
+                     .await
+                     .unwrap();
+             let b = import_accounts_full_encrypted_file(
+                 file_path.to_string_lossy().into_owned(),
+                 Some(PASS.to_string()),
+             )
+             .await
+             .unwrap();
+             let c = import_accounts_slim_text(slim).await.unwrap();
+             let again = import_accounts_full_encrypted_bytes(bytes_blob, Some(PASS.to_string()))
+                 .await
+                 .unwrap();
+             (a, b, c, again)
+-        };
+-        let (a, b, c, again) = tokio::time::timeout(Duration::from_secs(20), work)
+-            .await
+-            .expect("imports deadlocked");
++        });
+         assert_eq!(a.imported_count, 1);
+         assert_eq!(b.imported_count, 1);
+         assert_eq!(c.imported_count, 1);
+         assert_eq!(again.imported_count, 0);
+         assert_eq!(again.skipped_count, 1);
+         assert_eq!(load_accounts().unwrap().accounts.len(), 4);
+-        drop(home);
+     }
+ }
+diff --git a/src-tauri/src/web.rs b/src-tauri/src/web.rs
+index e85ed91..bf1f41b 100644
+--- a/src-tauri/src/web.rs
++++ b/src-tauri/src/web.rs
+@@ -179,21 +179,21 @@ fn parse_json_body(bytes: &[u8]) -> Result<Value, (u16, &'static str)> {
+ }
+ 
+ fn static_security_headers() -> Vec<Header> {
+     [
+         ("Content-Security-Policy", CONTENT_SECURITY_POLICY),
+         ("X-Content-Type-Options", "nosniff"),
+         ("Referrer-Policy", "no-referrer"),
+         ("X-Frame-Options", "DENY"),
+     ]
+     .into_iter()
+-    .filter_map(|(name, value)| header(name, value).ok())
++    .map(|(name, value)| header(name, value).expect("static header is valid"))
+     .collect()
+ }
+ 
+ pub fn run_lan_server(host: &str, port: u16, token: String) -> anyhow::Result<()> {
+     if let Err(err) = crate::auth::harden_config_permissions() {
+         eprintln!("[Startup] Failed to harden config permissions: {err:#}");
+     }
+     let address = format!("{host}:{port}");
+     let server = Server::http(&address)
+         .map_err(|err| anyhow::anyhow!("Failed to bind HTTP server on {address}: {err}"))?;
+@@ -450,23 +450,26 @@ fn respond_json(request: Request, status: StatusCode, payload: &Value) -> anyhow
+ fn respond_error(request: Request, status: u16, message: &str) -> anyhow::Result<()> {
+     respond_json(request, StatusCode(status), &json!({ "error": message }))
+ }
+ 
+ fn respond_text(
+     request: Request,
+     status: StatusCode,
+     body: &str,
+     content_type: &str,
+ ) -> anyhow::Result<()> {
+-    let response = Response::from_string(body.to_string())
++    let mut response = Response::from_string(body.to_string())
+         .with_status_code(status)
+         .with_header(header("Content-Type", content_type)?);
++    for security_header in static_security_headers() {
++        response.add_header(security_header);
++    }
+     request.respond(response)?;
+     Ok(())
+ }
+ 
+ fn header(name: &str, value: &str) -> anyhow::Result<Header> {
+     Header::from_bytes(name.as_bytes(), value.as_bytes()).map_err(|_| {
+         anyhow::anyhow!("Failed to create header {name}: invalid header value `{value}`")
+     })
+ }
+ 
+@@ -691,11 +694,95 @@ mod tests {
+             .chars()
+             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+         assert!(resolve_web_token(Some("a".repeat(40))).is_err());
+         assert!(resolve_web_token(Some("abcdefgh".repeat(4)[..31].to_string())).is_err());
+         let err = resolve_web_token(Some("abcdefgh".repeat(5)[..31].to_string())).unwrap_err();
+         assert!(err
+             .to_string()
+             .contains("at least 32 characters with at least 8 distinct characters"));
+         assert!(resolve_web_token(Some("abcdefghij".repeat(4))).is_ok());
+     }
++
++    #[test]
++    fn token_length_and_diversity_boundaries() {
++        // 31 chars, 8 distinct: too short.
++        let short = format!("{}{}", "abcdefgh".repeat(3), "abcdefg");
++        assert_eq!(short.chars().count(), 31);
++        assert!(resolve_web_token(Some(short)).is_err());
++        // 32 chars, exactly 8 distinct: accepted.
++        let exact = "abcdefgh".repeat(4);
++        assert_eq!(exact.chars().count(), 32);
++        assert!(resolve_web_token(Some(exact)).is_ok());
++        // 32 chars, 7 distinct: rejected.
++        let low = format!("{}{}", "abcdefg".repeat(4), "abcd");
++        assert_eq!(low.chars().count(), 32);
++        assert_eq!(low.chars().collect::<HashSet<_>>().len(), 7);
++        assert!(resolve_web_token(Some(low)).is_err());
++    }
++
++    fn start_test_server() -> (std::sync::Arc<Server>, std::net::SocketAddr) {
++        let server = std::sync::Arc::new(Server::http("127.0.0.1:0").unwrap());
++        let addr = server.server_addr().to_ip().unwrap();
++        let worker = server.clone();
++        std::thread::spawn(move || {
++            let runtime = Runtime::new().unwrap();
++            let dist = std::env::temp_dir();
++            for request in worker.incoming_requests() {
++                let _ = handle_request(request, &runtime, &dist, T);
++            }
++        });
++        (server, addr)
++    }
++
++    fn raw_status(addr: std::net::SocketAddr, request: &str) -> String {
++        use std::io::Write;
++        let mut stream = std::net::TcpStream::connect(addr).unwrap();
++        stream
++            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
++            .unwrap();
++        stream.write_all(request.as_bytes()).unwrap();
++        let mut buf = [0u8; 4096];
++        let n = stream.read(&mut buf).unwrap();
++        String::from_utf8_lossy(&buf[..n])
++            .lines()
++            .next()
++            .unwrap_or_default()
++            .to_string()
++    }
++
++    #[test]
++    fn huge_content_length_does_not_crash_server() {
++        let (server, addr) = start_test_server();
++        for declared in ["18446744073709551615", "9223372036854775807"] {
++            let first = raw_status(
++                addr,
++                &format!(
++                    "POST /api/invoke/list_accounts HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\n\r\n"
++                ),
++            );
++            assert!(first.contains("401"), "{first}");
++            let second = raw_status(addr, "GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n");
++            assert!(second.contains("200"), "{second}");
++        }
++        server.unblock();
++    }
++
++    #[test]
++    fn error_responses_carry_security_headers() {
++        use std::io::Write;
++        let (server, addr) = start_test_server();
++        let mut stream = std::net::TcpStream::connect(addr).unwrap();
++        stream
++            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
++            .unwrap();
++        stream
++            .write_all(b"PUT /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
++            .unwrap();
++        let mut text = String::new();
++        stream.read_to_string(&mut text).unwrap();
++        let lower = text.to_ascii_lowercase();
++        assert!(lower.starts_with("http/1.1 405"), "{text}");
++        assert!(lower.contains("content-security-policy:"), "{text}");
++        assert!(lower.contains("x-frame-options: deny"), "{text}");
++        server.unblock();
++    }
+ }
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/.gitattributes b/src-tauri/vendor/tiny_http-0.12.0/.gitattributes
+new file mode 100644
+index 0000000..412eeda
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/.gitattributes
+@@ -0,0 +1,22 @@
++# Auto detect text files and perform LF normalization
++* text=auto
++
++# Custom for Visual Studio
++*.cs     diff=csharp
++*.sln    merge=union
++*.csproj merge=union
++*.vbproj merge=union
++*.fsproj merge=union
++*.dbproj merge=union
++
++# Standard to msysgit
++*.doc	 diff=astextplain
++*.DOC	 diff=astextplain
++*.docx diff=astextplain
++*.DOCX diff=astextplain
++*.dot  diff=astextplain
++*.DOT  diff=astextplain
++*.pdf  diff=astextplain
++*.PDF	 diff=astextplain
++*.rtf	 diff=astextplain
++*.RTF	 diff=astextplain
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/.github/workflows/ci.yaml b/src-tauri/vendor/tiny_http-0.12.0/.github/workflows/ci.yaml
+new file mode 100644
+index 0000000..e4902a5
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/.github/workflows/ci.yaml
+@@ -0,0 +1,64 @@
++on: [push, pull_request]
++name: CI
++jobs:
++  clippy_rustfmt:
++    name: Lint & Format
++    runs-on: ubuntu-latest
++    strategy:
++      matrix:
++        features:
++          - default
++          - ssl-openssl
++          - ssl-rustls
++    steps:
++      - uses: actions/checkout@v2
++      - name: Install stable toolchain
++        uses: actions-rs/toolchain@v1
++        with:
++          toolchain: stable
++          components: rustfmt, clippy
++
++      - name: Clippy
++        uses: actions-rs/cargo@v1
++        with:
++          command: clippy
++          args: --features ${{ matrix.features }}
++
++      - name: Format
++        uses: actions-rs/cargo@v1
++        with:
++          command: fmt
++          args: -- --check
++
++  test:
++    name: Build & Test
++    runs-on: ubuntu-latest
++    strategy:
++      matrix:
++        rust:
++          - stable
++          - nightly
++          - 1.56
++        features:
++          - default
++          - ssl-openssl
++          - ssl-rustls
++    steps:
++      - uses: actions/checkout@v2
++      - name: Install toolchain
++        uses: actions-rs/toolchain@v1
++        with:
++          toolchain: ${{ matrix.rust }}
++          override: true
++
++      - name: Build
++        uses: actions-rs/cargo@v1
++        with:
++          command: build
++          args: --features ${{ matrix.features }}
++
++      - name: Test
++        uses: actions-rs/cargo@v1
++        with:
++          command: test
++          args: --features ${{ matrix.features }}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/.gitignore b/src-tauri/vendor/tiny_http-0.12.0/.gitignore
+new file mode 100644
+index 0000000..a450337
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/.gitignore
+@@ -0,0 +1,3 @@
++Cargo.lock
++target/
++.idea
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/CHANGELOG.md b/src-tauri/vendor/tiny_http-0.12.0/CHANGELOG.md
+new file mode 100644
+index 0000000..59c5ad9
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/CHANGELOG.md
+@@ -0,0 +1,172 @@
++# Changes
++
++## 0.12.0
++* Bumped the minimum compiler version tested by CI to 1.56 - this is necessary due to an increasing number of dependencies
++  introducing Cargo manifest features only supported on newer versions of Rust.
++
++* [Add support for UNIX sockets](https://github.com/tiny-http/tiny-http/pull/224)
++
++  Thanks to @ColonelThirtyTwo for adding support for binding to UNIX sockets when creating a tiny-http server. This change
++  makes a few small breaking API modifications, if you are constructing `ServerConfig` manually you will need to use the new `ListenAddr`
++  type rather than directly supplying a `net::SocketAddr`. Likewise `Server::server_addr()` will now return an enum that can
++  represent either a TCP socket or a UNIX socket.
++
++  Finally `Request::remote_addr()` now returns an `Option<&SocketAddr>` as UNIX sockets don't ever have a remote host.
++
++* [Reduce required dependencies by switching to `httpdate`](https://github.com/tiny-http/tiny-http/pull/228)
++
++  @esheppa replaced our internal HTTPDate type with the `httpdate` library (used extensively in the community by Hyper, Tokio and others)
++  which reduces our baseline dependency tree from 18 crates to 5!
++
++* `TestRequest::path` no longer has a `'static` bound, allowing for fuzzers to generate test request paths at runtime.
++
++* Unpinned `zeroize` so it can float around any stable `^1` version.
++
++## 0.11.0
++
++* [Add support for Rustls](https://github.com/tiny-http/tiny-http/pull/218)
++
++  Thanks to @3xmblzj5 and @travispaul for their help in implementing [`Rustls`](https://github.com/rustls/rustls) as a
++  drop-in replacement for OpenSSL, you can now build `tiny-http` with TLS support without any external dependencies!
++  OpenSSL will remain the default implementation if you just enable the `ssl` feature, but you are strongly encouraged
++  to use `ssl-rustls` where possible!
++
++* [Fix incorrect certificate chain loading](https://github.com/tiny-http/tiny-http/commit/876efd6b752e991c699d27d3d0ad9a47e9d35c29)
++
++  Fix a longstanding bug where we were only loading the first (i.e. the leaf) certificate from any PEM file supplied by
++  the user.
++
++
++## 0.10.0
++
++* [Replace chrono with time-rs](https://github.com/tiny-http/tiny-http/commit/75ac7758fd0ca660c35f58c2a36edb23a42cda32)
++
++  `chrono` was only used to store and format `DateTime` into the slightly odd format required by RFC 7231, so to
++  avoid the numerous RUSTSEC advisories generated by the `localtime_r` issue, we can just drop it entirely and switch
++  to `time-rs`.
++  Unfortunately this means we need to **bump our minimum tested compiler version to 1.51**, and as such this change
++  requires a full minor release.
++
++## 0.9.0
++
++* [Rust 2018 Refactor](https://github.com/tiny-http/tiny-http/pull/208)
++* [Enable prompt responses, before the request has been fully read](https://github.com/tiny-http/tiny-http/pull/207)
++
++  This isn't an API change, but does result in different behaviour to 0.8.2 and so justifies a minor version bump.
++
++  HTTP requests now return a boxed `FusedReader` which drops the underlying
++  reader once it reaches EOF, such that the reader no longer needs to be
++  explicitly consumed and the server may now respond with e.g. a "413 Payload
++  too large" without waiting for the whole reader.
++
++* Bumped the minimum compiler version tested by CI to 1.48 (the version supported in Debian Bullseye)
++
++## 0.8.2
++
++* [Add TestRequest for writing server tests more easily](https://github.com/tiny-http/tiny-http/pull/203)
++
++## 0.8.1
++
++* [Don't set Transfer-Encoding for 1xx or 204 Responses](https://github.com/tiny-http/tiny-http/pull/198)
++
++## 0.8.0
++
++* [Fix RUSTSEC-2020-0031](https://github.com/tiny-http/tiny-http/pull/190)
++* [Filter out the same socket-closing errors on flush as on write](https://github.com/tiny-http/tiny-http/pull/192)
++* [response: Drop the use of EqualReader for TransferEncoding::Identity](https://github.com/tiny-http/tiny-http/pull/183)
++* [Add unblock method for graceful shutdown](https://github.com/tiny-http/tiny-http/pull/184)
++* [Response: Don't forget `chunked_threshold`](https://github.com/tiny-http/tiny-http/pull/177)
++* [Response: Allow manual handling of Range requests](https://github.com/tiny-http/tiny-http/pull/175)
++* [Feature | Getters for Response Status Code & Data Length Properties](https://github.com/tiny-http/tiny-http/pull/186)
++
++## 0.7.0
++
++* [Fix HTTPS deadlock](https://github.com/tiny-http/tiny-http/pull/151)
++* [Relicense to MIT/Apache-2.0](https://github.com/tiny-http/tiny-http/pull/163)
++* [Update `ascii` dependency](https://github.com/tiny-http/tiny-http/pull/165)
++* [Fix typo in README](https://github.com/tiny-http/tiny-http/pull/171)
++* [Fix compilation errors in benchmark](https://github.com/tiny-http/tiny-http/pull/170)
++* [Update `url` dependency](https://github.com/tiny-http/tiny-http/pull/168)
++* [Update `chunked_transfer` dependency](https://github.com/tiny-http/tiny-http/pull/166)
++
++## 0.6.2
++
++* [Remove AsciiExt usage](https://github.com/tiny-http/tiny-http/pull/152)
++* [Remove unused EncodingDecoder](https://github.com/tiny-http/tiny-http/pull/153)
++
++## 0.6.1
++
++* [Fix documentation typo](https://github.com/tiny-http/tiny-http/pull/148)
++* [Expose chunked_threshold on Response](https://github.com/tiny-http/tiny-http/pull/150)
++
++## 0.6.0
++
++* [Bump dependencies](https://github.com/tiny-http/tiny-http/pull/142)
++* [Fix `next_header_source` alignment](https://github.com/tiny-http/tiny-http/pull/140)
++
++## 0.5.9
++
++* Expanded and changed status code description mapping according to IANA registry:
++ * https://github.com/tiny-http/tiny-http/pull/138
++
++## 0.5.8
++
++* Update links to reflect repository ownership change: https://github.com/frewsxcv/tiny-http -> https://github.com/tiny-http/tiny-http
++
++## 0.5.7
++
++* Fix using Transfer-Encoding: identity with no content length
++ * https://github.com/tiny-http/tiny-http/pull/126
++
++## 0.5.6
++
++* Update link to documentation
++ * https://github.com/tiny-http/tiny-http/pull/123
++* Fix websockets
++ * https://github.com/tiny-http/tiny-http/pull/124
++* Drop the request reader earlier
++ * https://github.com/tiny-http/tiny-http/pull/125
++
++## 0.5.5
++
++* Start using the log crate
++ * https://github.com/tiny-http/tiny-http/pull/121
++* Unblock the accept thread on shutdown
++ * https://github.com/tiny-http/tiny-http/pull/120
++
++## 0.5.4
++
++* Fix compilation warnings
++ * https://github.com/tiny-http/tiny-http/pull/118
++
++## 0.5.3
++
++* Add try_recv_timeout function to the server
++ * https://github.com/tiny-http/tiny-http/pull/116
++
++## 0.5.2
++
++* Update ascii to version 0.7
++ * https://github.com/tiny-http/tiny-http/pull/114
++
++## 0.5.1
++
++* Request::respond now returns an IoResult
++ * https://github.com/tiny-http/tiny-http/pull/110
++
++## 0.5.0
++
++* HTTPS support
++ * https://github.com/tiny-http/tiny-http/pull/107
++* Rework the server creation API
++ * https://github.com/tiny-http/tiny-http/pull/106
++
++## 0.4.1
++
++* Allow binding to a nic by specifying the socket address
++ * https://github.com/tiny-http/tiny-http/pull/103
++
++## 0.4.0
++
++* Make Method into an enum instead of a character string
++ * https://github.com/tiny-http/tiny-http/pull/102
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/Cargo.toml b/src-tauri/vendor/tiny_http-0.12.0/Cargo.toml
+new file mode 100644
+index 0000000..7f25f3a
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/Cargo.toml
+@@ -0,0 +1,82 @@
++# THIS FILE IS AUTOMATICALLY GENERATED BY CARGO
++#
++# When uploading crates to the registry Cargo will automatically
++# "normalize" Cargo.toml files for maximal compatibility
++# with all versions of Cargo and also rewrite `path` dependencies
++# to registry (e.g., crates.io) dependencies.
++#
++# If you are reading this file be aware that the original Cargo.toml
++# will likely look very different (and much more reasonable).
++# See Cargo.toml.orig for the original contents.
++
++[package]
++edition = "2018"
++name = "tiny_http"
++version = "0.12.0"
++authors = [
++    "pierre.krieger1708@gmail.com",
++    "Corey Farwell <coreyf@rwell.org>",
++]
++description = "Low level HTTP server library"
++documentation = "https://tiny-http.github.io/tiny-http/tiny_http/index.html"
++readme = "README.md"
++keywords = [
++    "http",
++    "server",
++    "web",
++]
++license = "MIT OR Apache-2.0"
++repository = "https://github.com/tiny-http/tiny-http"
++
++[package.metadata.docs.rs]
++features = ["ssl-openssl"]
++
++[dependencies.ascii]
++version = "1.0"
++
++[dependencies.chunked_transfer]
++version = "1"
++
++[dependencies.httpdate]
++version = "1.0.2"
++
++[dependencies.log]
++version = "0.4.4"
++
++[dependencies.openssl]
++version = "0.10"
++optional = true
++
++[dependencies.rustls]
++version = "0.20"
++optional = true
++
++[dependencies.rustls-pemfile]
++version = "0.2.1"
++optional = true
++
++[dependencies.zeroize]
++version = "1"
++optional = true
++
++[dev-dependencies.fdlimit]
++version = "0.1"
++
++[dev-dependencies.rustc-serialize]
++version = "0.3"
++
++[dev-dependencies.sha1]
++version = "0.6.0"
++
++[features]
++default = []
++ssl = ["ssl-openssl"]
++ssl-openssl = [
++    "openssl",
++    "zeroize",
++]
++ssl-rustls = [
++    "rustls",
++    "rustls-pemfile",
++    "zeroize",
++]
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/Cargo.toml.orig b/src-tauri/vendor/tiny_http-0.12.0/Cargo.toml.orig
+new file mode 100644
+index 0000000..1bc6851
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/Cargo.toml.orig
+@@ -0,0 +1,37 @@
++[package]
++name = "tiny_http"
++version = "0.12.0"
++authors = ["pierre.krieger1708@gmail.com",
++           "Corey Farwell <coreyf@rwell.org>"]
++description = "Low level HTTP server library"
++documentation = "https://tiny-http.github.io/tiny-http/tiny_http/index.html"
++keywords = ["http", "server", "web"]
++license = "MIT OR Apache-2.0"
++repository = "https://github.com/tiny-http/tiny-http"
++edition = "2018"
++
++[features]
++default = []
++ssl = ["ssl-openssl"]
++ssl-openssl = ["openssl", "zeroize"]
++ssl-rustls = ["rustls", "rustls-pemfile", "zeroize"]
++
++[dependencies]
++ascii = "1.0"
++chunked_transfer = "1"
++log = "0.4.4"
++httpdate = "1.0.2"
++
++openssl = { version = "0.10", optional = true }
++rustls = { version = "0.20", optional = true }
++rustls-pemfile = { version = "0.2.1", optional = true }
++zeroize = { version = "1", optional = true }
++
++[dev-dependencies]
++rustc-serialize = "0.3"
++sha1 = "0.6.0"
++fdlimit = "0.1"
++
++[package.metadata.docs.rs]
++# Enable just one SSL implementation
++features = ["ssl-openssl"]
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/LICENSE-APACHE b/src-tauri/vendor/tiny_http-0.12.0/LICENSE-APACHE
+new file mode 100644
+index 0000000..16fe87b
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/LICENSE-APACHE
+@@ -0,0 +1,201 @@
++                              Apache License
++                        Version 2.0, January 2004
++                     http://www.apache.org/licenses/
++
++TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++1. Definitions.
++
++   "License" shall mean the terms and conditions for use, reproduction,
++   and distribution as defined by Sections 1 through 9 of this document.
++
++   "Licensor" shall mean the copyright owner or entity authorized by
++   the copyright owner that is granting the License.
++
++   "Legal Entity" shall mean the union of the acting entity and all
++   other entities that control, are controlled by, or are under common
++   control with that entity. For the purposes of this definition,
++   "control" means (i) the power, direct or indirect, to cause the
++   direction or management of such entity, whether by contract or
++   otherwise, or (ii) ownership of fifty percent (50%) or more of the
++   outstanding shares, or (iii) beneficial ownership of such entity.
++
++   "You" (or "Your") shall mean an individual or Legal Entity
++   exercising permissions granted by this License.
++
++   "Source" form shall mean the preferred form for making modifications,
++   including but not limited to software source code, documentation
++   source, and configuration files.
++
++   "Object" form shall mean any form resulting from mechanical
++   transformation or translation of a Source form, including but
++   not limited to compiled object code, generated documentation,
++   and conversions to other media types.
++
++   "Work" shall mean the work of authorship, whether in Source or
++   Object form, made available under the License, as indicated by a
++   copyright notice that is included in or attached to the work
++   (an example is provided in the Appendix below).
++
++   "Derivative Works" shall mean any work, whether in Source or Object
++   form, that is based on (or derived from) the Work and for which the
++   editorial revisions, annotations, elaborations, or other modifications
++   represent, as a whole, an original work of authorship. For the purposes
++   of this License, Derivative Works shall not include works that remain
++   separable from, or merely link (or bind by name) to the interfaces of,
++   the Work and Derivative Works thereof.
++
++   "Contribution" shall mean any work of authorship, including
++   the original version of the Work and any modifications or additions
++   to that Work or Derivative Works thereof, that is intentionally
++   submitted to Licensor for inclusion in the Work by the copyright owner
++   or by an individual or Legal Entity authorized to submit on behalf of
++   the copyright owner. For the purposes of this definition, "submitted"
++   means any form of electronic, verbal, or written communication sent
++   to the Licensor or its representatives, including but not limited to
++   communication on electronic mailing lists, source code control systems,
++   and issue tracking systems that are managed by, or on behalf of, the
++   Licensor for the purpose of discussing and improving the Work, but
++   excluding communication that is conspicuously marked or otherwise
++   designated in writing by the copyright owner as "Not a Contribution."
++
++   "Contributor" shall mean Licensor and any individual or Legal Entity
++   on behalf of whom a Contribution has been received by Licensor and
++   subsequently incorporated within the Work.
++
++2. Grant of Copyright License. Subject to the terms and conditions of
++   this License, each Contributor hereby grants to You a perpetual,
++   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++   copyright license to reproduce, prepare Derivative Works of,
++   publicly display, publicly perform, sublicense, and distribute the
++   Work and such Derivative Works in Source or Object form.
++
++3. Grant of Patent License. Subject to the terms and conditions of
++   this License, each Contributor hereby grants to You a perpetual,
++   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++   (except as stated in this section) patent license to make, have made,
++   use, offer to sell, sell, import, and otherwise transfer the Work,
++   where such license applies only to those patent claims licensable
++   by such Contributor that are necessarily infringed by their
++   Contribution(s) alone or by combination of their Contribution(s)
++   with the Work to which such Contribution(s) was submitted. If You
++   institute patent litigation against any entity (including a
++   cross-claim or counterclaim in a lawsuit) alleging that the Work
++   or a Contribution incorporated within the Work constitutes direct
++   or contributory patent infringement, then any patent licenses
++   granted to You under this License for that Work shall terminate
++   as of the date such litigation is filed.
++
++4. Redistribution. You may reproduce and distribute copies of the
++   Work or Derivative Works thereof in any medium, with or without
++   modifications, and in Source or Object form, provided that You
++   meet the following conditions:
++
++   (a) You must give any other recipients of the Work or
++       Derivative Works a copy of this License; and
++
++   (b) You must cause any modified files to carry prominent notices
++       stating that You changed the files; and
++
++   (c) You must retain, in the Source form of any Derivative Works
++       that You distribute, all copyright, patent, trademark, and
++       attribution notices from the Source form of the Work,
++       excluding those notices that do not pertain to any part of
++       the Derivative Works; and
++
++   (d) If the Work includes a "NOTICE" text file as part of its
++       distribution, then any Derivative Works that You distribute must
++       include a readable copy of the attribution notices contained
++       within such NOTICE file, excluding those notices that do not
++       pertain to any part of the Derivative Works, in at least one
++       of the following places: within a NOTICE text file distributed
++       as part of the Derivative Works; within the Source form or
++       documentation, if provided along with the Derivative Works; or,
++       within a display generated by the Derivative Works, if and
++       wherever such third-party notices normally appear. The contents
++       of the NOTICE file are for informational purposes only and
++       do not modify the License. You may add Your own attribution
++       notices within Derivative Works that You distribute, alongside
++       or as an addendum to the NOTICE text from the Work, provided
++       that such additional attribution notices cannot be construed
++       as modifying the License.
++
++   You may add Your own copyright statement to Your modifications and
++   may provide additional or different license terms and conditions
++   for use, reproduction, or distribution of Your modifications, or
++   for any such Derivative Works as a whole, provided Your use,
++   reproduction, and distribution of the Work otherwise complies with
++   the conditions stated in this License.
++
++5. Submission of Contributions. Unless You explicitly state otherwise,
++   any Contribution intentionally submitted for inclusion in the Work
++   by You to the Licensor shall be under the terms and conditions of
++   this License, without any additional terms or conditions.
++   Notwithstanding the above, nothing herein shall supersede or modify
++   the terms of any separate license agreement you may have executed
++   with Licensor regarding such Contributions.
++
++6. Trademarks. This License does not grant permission to use the trade
++   names, trademarks, service marks, or product names of the Licensor,
++   except as required for reasonable and customary use in describing the
++   origin of the Work and reproducing the content of the NOTICE file.
++
++7. Disclaimer of Warranty. Unless required by applicable law or
++   agreed to in writing, Licensor provides the Work (and each
++   Contributor provides its Contributions) on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++   implied, including, without limitation, any warranties or conditions
++   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++   PARTICULAR PURPOSE. You are solely responsible for determining the
++   appropriateness of using or redistributing the Work and assume any
++   risks associated with Your exercise of permissions under this License.
++
++8. Limitation of Liability. In no event and under no legal theory,
++   whether in tort (including negligence), contract, or otherwise,
++   unless required by applicable law (such as deliberate and grossly
++   negligent acts) or agreed to in writing, shall any Contributor be
++   liable to You for damages, including any direct, indirect, special,
++   incidental, or consequential damages of any character arising as a
++   result of this License or out of the use or inability to use the
++   Work (including but not limited to damages for loss of goodwill,
++   work stoppage, computer failure or malfunction, or any and all
++   other commercial damages or losses), even if such Contributor
++   has been advised of the possibility of such damages.
++
++9. Accepting Warranty or Additional Liability. While redistributing
++   the Work or Derivative Works thereof, You may choose to offer,
++   and charge a fee for, acceptance of support, warranty, indemnity,
++   or other liability obligations and/or rights consistent with this
++   License. However, in accepting such obligations, You may act only
++   on Your own behalf and on Your sole responsibility, not on behalf
++   of any other Contributor, and only if You agree to indemnify,
++   defend, and hold each Contributor harmless for any liability
++   incurred by, or claims asserted against, such Contributor by reason
++   of your accepting any such warranty or additional liability.
++
++END OF TERMS AND CONDITIONS
++
++APPENDIX: How to apply the Apache License to your work.
++
++   To apply the Apache License to your work, attach the following
++   boilerplate notice, with the fields enclosed by brackets "[]"
++   replaced with your own identifying information. (Don't include
++   the brackets!)  The text should be enclosed in the appropriate
++   comment syntax for the file format. We also recommend that a
++   file or class name and description of purpose be included on the
++   same "printed page" as the copyright notice for easier
++   identification within third-party archives.
++
++Copyright [yyyy] [name of copyright owner]
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++	http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/LICENSE-MIT b/src-tauri/vendor/tiny_http-0.12.0/LICENSE-MIT
+new file mode 100644
+index 0000000..474b788
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/LICENSE-MIT
+@@ -0,0 +1,25 @@
++Copyright (c) 2014-2019 The tiny-http contributors
++
++Permission is hereby granted, free of charge, to any
++person obtaining a copy of this software and associated
++documentation files (the "Software"), to deal in the
++Software without restriction, including without
++limitation the rights to use, copy, modify, merge,
++publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software
++is furnished to do so, subject to the following
++conditions:
++
++The above copyright notice and this permission notice
++shall be included in all copies or substantial portions
++of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
++ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
++TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
++PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
++SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
++OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
++IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++DEALINGS IN THE SOFTWARE.
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/README.md b/src-tauri/vendor/tiny_http-0.12.0/README.md
+new file mode 100644
+index 0000000..0d43793
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/README.md
+@@ -0,0 +1,108 @@
++# tiny-http
++
++[![Crate][crate_img]][crate]
++[![Documentation][docs_img]][docs]
++![License][license_img]
++[![CI Status][ci_badge]][ci_link]
++
++[**Documentation**](https://docs.rs/tiny_http)
++
++Tiny but strong HTTP server in Rust.
++Its main objectives are to be 100% compliant with the HTTP standard and to provide an easy way to create an HTTP server.
++
++What does **tiny-http** handle?
++ - Accepting and managing connections to the clients
++ - Parsing requests
++ - Requests pipelining
++ - HTTPS (using either OpenSSL or Rustls)
++ - Transfer-Encoding and Content-Encoding
++ - Turning user input (eg. POST input) into a contiguous UTF-8 string (**not implemented yet**)
++ - Ranges (**not implemented yet**)
++ - `Connection: upgrade` (used by websockets)
++
++Tiny-http handles everything that is related to client connections and data transfers and encoding.
++
++Everything else (parsing the values of the headers, multipart data, routing, etags, cache-control, HTML templates, etc.) must be handled by your code.
++If you want to create a website in Rust, I strongly recommend using a framework instead of this library.
++
++### Installation
++
++Add this to the `Cargo.toml` file of your project:
++
++```toml
++[dependencies]
++tiny_http = "0.11"
++```
++
++### Usage
++
++```rust
++use tiny_http::{Server, Response};
++
++let server = Server::http("0.0.0.0:8000").unwrap();
++
++for request in server.incoming_requests() {
++    println!("received request! method: {:?}, url: {:?}, headers: {:?}",
++        request.method(),
++        request.url(),
++        request.headers()
++    );
++
++    let response = Response::from_string("hello world");
++    request.respond(response);
++}
++```
++
++### Speed
++
++Tiny-http was designed with speed in mind:
++ - Each client connection will be dispatched to a thread pool. Each thread will handle one client.
++ If there is no thread available when a client connects, a new one is created. Threads that are idle
++ for a long time (currently 5 seconds) will automatically die.
++ - If multiple requests from the same client are being pipelined (ie. multiple requests
++ are sent without waiting for the answer), tiny-http will read them all at once and they will
++ all be available via `server.recv()`. Tiny-http will automatically rearrange the responses
++ so that they are sent in the right order.
++ - One exception to the previous statement exists when a request has a large body (currently > 1kB),
++ in which case the request handler will read the body directly from the stream and tiny-http
++ will wait for it to be read before processing the next request. Tiny-http will never wait for
++ a request to be answered to read the next one.
++ - When a client connection has sent its last request (by sending `Connection: close` header),
++ the thread will immediately stop reading from this client and can be reclaimed, even when the
++ request has not yet been answered. The reading part of the socket will also be immediately closed.
++ - Decoding the client's request is done lazily. If you don't read the request's body, it will not
++ be decoded.
++
++### Examples
++
++Examples of tiny-http in use:
++
++* [heroku-tiny-http-hello-world](https://github.com/frewsxcv/heroku-tiny-http-hello-world) - A simple web application demonstrating how to deploy tiny-http to Heroku
++* [crate-deps](https://github.com/frewsxcv/crate-deps) - A web service that generates images of dependency graphs for crates hosted on crates.io
++* [rouille](https://crates.io/crates/rouille) - Web framework built on tiny-http
++
++### License
++
++This project is licensed under either of
++
++ * Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or
++   http://www.apache.org/licenses/LICENSE-2.0)
++ * MIT license ([LICENSE-MIT](LICENSE-MIT) or
++   http://opensource.org/licenses/MIT)
++
++at your option.
++
++#### Contribution
++
++Unless you explicitly state otherwise, any contribution intentionally submitted
++for inclusion in tiny-http by you, as defined in the Apache-2.0 license, shall be
++dual licensed as above, without any additional terms or conditions.
++
++<!-- Links and Badges -->
++[crate_img]: https://img.shields.io/crates/v/tiny_http.svg?logo=rust "Crate Page"
++[crate]: https://crates.io/crates/tiny_http "Crate Link"
++[docs]: https://docs.rs/tiny_http "Documentation"
++[docs_img]: https://docs.rs/tiny_http/badge.svg "Documentation"
++[license_img]: https://img.shields.io/crates/l/tiny_http.svg "License"
++[ci_badge]: https://github.com/tiny-http/tiny-http/actions/workflows/ci.yaml/badge.svg "CI Status"
++[ci_link]: https://github.com/tiny-http/tiny-http/actions/workflows/ci.yaml "Workflow Link"
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/client.rs b/src-tauri/vendor/tiny_http-0.12.0/src/client.rs
+new file mode 100644
+index 0000000..68bbd46
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/client.rs
+@@ -0,0 +1,309 @@
++use ascii::AsciiString;
++
++use std::io::Error as IoError;
++use std::io::Result as IoResult;
++use std::io::{BufReader, BufWriter, ErrorKind, Read};
++
++use std::net::SocketAddr;
++use std::str::FromStr;
++
++use crate::common::{HTTPVersion, Method};
++use crate::util::RefinedTcpStream;
++use crate::util::{SequentialReader, SequentialReaderBuilder, SequentialWriterBuilder};
++use crate::Request;
++
++/// A ClientConnection is an object that will store a socket to a client
++/// and return Request objects.
++pub struct ClientConnection {
++    // address of the client
++    remote_addr: IoResult<Option<SocketAddr>>,
++
++    // sequence of Readers to the stream, so that the data is not read in
++    //  the wrong order
++    source: SequentialReaderBuilder<BufReader<RefinedTcpStream>>,
++
++    // sequence of Writers to the stream, to avoid writing response #2 before
++    //  response #1
++    sink: SequentialWriterBuilder<BufWriter<RefinedTcpStream>>,
++
++    // Reader to read the next header from
++    next_header_source: SequentialReader<BufReader<RefinedTcpStream>>,
++
++    // set to true if we know that the previous request is the last one
++    no_more_requests: bool,
++
++    // true if the connection goes through SSL
++    secure: bool,
++}
++
++/// Error that can happen when reading a request.
++#[derive(Debug)]
++enum ReadError {
++    WrongRequestLine,
++    WrongHeader(HTTPVersion),
++    /// the client sent an unrecognized `Expect` header
++    ExpectationFailed(HTTPVersion),
++    ReadIoError(IoError),
++}
++
++impl ClientConnection {
++    /// Creates a new `ClientConnection` that takes ownership of the `TcpStream`.
++    pub fn new(
++        write_socket: RefinedTcpStream,
++        mut read_socket: RefinedTcpStream,
++    ) -> ClientConnection {
++        let remote_addr = read_socket.peer_addr();
++        let secure = read_socket.secure();
++
++        let mut source = SequentialReaderBuilder::new(BufReader::with_capacity(1024, read_socket));
++        let first_header = source.next().unwrap();
++
++        ClientConnection {
++            source,
++            sink: SequentialWriterBuilder::new(BufWriter::with_capacity(1024, write_socket)),
++            remote_addr,
++            next_header_source: first_header,
++            no_more_requests: false,
++            secure,
++        }
++    }
++
++    /// true if the connection is HTTPS
++    pub fn secure(&self) -> bool {
++        self.secure
++    }
++
++    /// Reads the next line from self.next_header_source.
++    ///
++    /// Reads until `CRLF` is reached. The next read will start
++    ///  at the first byte of the new line.
++    fn read_next_line(&mut self) -> IoResult<AsciiString> {
++        let mut buf = Vec::new();
++        let mut prev_byte_was_cr = false;
++
++        loop {
++            let byte = self.next_header_source.by_ref().bytes().next();
++
++            let byte = match byte {
++                Some(b) => b?,
++                None => return Err(IoError::new(ErrorKind::ConnectionAborted, "Unexpected EOF")),
++            };
++
++            if byte == b'\n' && prev_byte_was_cr {
++                buf.pop(); // removing the '\r'
++                return AsciiString::from_ascii(buf)
++                    .map_err(|_| IoError::new(ErrorKind::InvalidInput, "Header is not in ASCII"));
++            }
++
++            prev_byte_was_cr = byte == b'\r';
++
++            buf.push(byte);
++        }
++    }
++
++    /// Reads a request from the stream.
++    /// Blocks until the header has been read.
++    fn read(&mut self) -> Result<Request, ReadError> {
++        let (method, path, version, headers) = {
++            // reading the request line
++            let (method, path, version) = {
++                let line = self.read_next_line().map_err(ReadError::ReadIoError)?;
++
++                parse_request_line(
++                    line.as_str().trim(), // TODO: remove this conversion
++                )?
++            };
++
++            // getting all headers
++            let headers = {
++                let mut headers = Vec::new();
++                loop {
++                    let line = self.read_next_line().map_err(ReadError::ReadIoError)?;
++
++                    if line.is_empty() {
++                        break;
++                    };
++                    headers.push(match FromStr::from_str(line.as_str().trim()) {
++                        // TODO: remove this conversion
++                        Ok(h) => h,
++                        _ => return Err(ReadError::WrongHeader(version)),
++                    });
++                }
++
++                headers
++            };
++
++            (method, path, version, headers)
++        };
++
++        // building the writer for the request
++        let writer = self.sink.next().unwrap();
++
++        // follow-up for next potential request
++        let mut data_source = self.source.next().unwrap();
++        std::mem::swap(&mut self.next_header_source, &mut data_source);
++
++        // building the next reader
++        let request = crate::request::new_request(
++            self.secure,
++            method,
++            path,
++            version.clone(),
++            headers,
++            *self.remote_addr.as_ref().unwrap(),
++            data_source,
++            writer,
++        )
++        .map_err(|e| {
++            use crate::request;
++            match e {
++                request::RequestCreationError::CreationIoError(e) => ReadError::ReadIoError(e),
++                request::RequestCreationError::ExpectationFailed => {
++                    ReadError::ExpectationFailed(version)
++                }
++            }
++        })?;
++
++        // return the request
++        Ok(request)
++    }
++}
++
++impl Iterator for ClientConnection {
++    type Item = Request;
++
++    /// Blocks until the next Request is available.
++    /// Returns None when no new Requests will come from the client.
++    fn next(&mut self) -> Option<Request> {
++        use crate::{Response, StatusCode};
++
++        // the client sent a "connection: close" header in this previous request
++        //  or is using HTTP 1.0, meaning that no new request will come
++        if self.no_more_requests {
++            return None;
++        }
++
++        loop {
++            let rq = match self.read() {
++                Err(ReadError::WrongRequestLine) => {
++                    let writer = self.sink.next().unwrap();
++                    let response = Response::new_empty(StatusCode(400));
++                    response
++                        .raw_print(writer, HTTPVersion(1, 1), &[], false, None)
++                        .ok();
++                    return None; // we don't know where the next request would start,
++                                 // se we have to close
++                }
++
++                Err(ReadError::WrongHeader(ver)) => {
++                    let writer = self.sink.next().unwrap();
++                    let response = Response::new_empty(StatusCode(400));
++                    response.raw_print(writer, ver, &[], false, None).ok();
++                    return None; // we don't know where the next request would start,
++                                 // se we have to close
++                }
++
++                Err(ReadError::ReadIoError(ref err)) if err.kind() == ErrorKind::TimedOut => {
++                    // request timeout
++                    let writer = self.sink.next().unwrap();
++                    let response = Response::new_empty(StatusCode(408));
++                    response
++                        .raw_print(writer, HTTPVersion(1, 1), &[], false, None)
++                        .ok();
++                    return None; // closing the connection
++                }
++
++                Err(ReadError::ExpectationFailed(ver)) => {
++                    let writer = self.sink.next().unwrap();
++                    let response = Response::new_empty(StatusCode(417));
++                    response.raw_print(writer, ver, &[], true, None).ok();
++                    return None; // TODO: should be recoverable, but needs handling in case of body
++                }
++
++                Err(ReadError::ReadIoError(_)) => return None,
++
++                Ok(rq) => rq,
++            };
++
++            // checking HTTP version
++            if *rq.http_version() > (1, 1) {
++                let writer = self.sink.next().unwrap();
++                let response = Response::from_string(
++                    "This server only supports HTTP versions 1.0 and 1.1".to_owned(),
++                )
++                .with_status_code(StatusCode(505));
++                response
++                    .raw_print(writer, HTTPVersion(1, 1), &[], false, None)
++                    .ok();
++                continue;
++            }
++
++            // updating the status of the connection
++            let connection_header = rq
++                .headers()
++                .iter()
++                .find(|h| h.field.equiv("Connection"))
++                .map(|h| h.value.as_str());
++
++            let lowercase = connection_header.map(|h| h.to_ascii_lowercase());
++
++            match lowercase {
++                Some(ref val) if val.contains("close") => self.no_more_requests = true,
++                Some(ref val) if val.contains("upgrade") => self.no_more_requests = true,
++                Some(ref val)
++                    if !val.contains("keep-alive") && *rq.http_version() == HTTPVersion(1, 0) =>
++                {
++                    self.no_more_requests = true
++                }
++                None if *rq.http_version() == HTTPVersion(1, 0) => self.no_more_requests = true,
++                _ => (),
++            };
++
++            // returning the request
++            return Some(rq);
++        }
++    }
++}
++
++/// Parses a "HTTP/1.1" string.
++fn parse_http_version(version: &str) -> Result<HTTPVersion, ReadError> {
++    let (major, minor) = match version {
++        "HTTP/0.9" => (0, 9),
++        "HTTP/1.0" => (1, 0),
++        "HTTP/1.1" => (1, 1),
++        "HTTP/2.0" => (2, 0),
++        "HTTP/3.0" => (3, 0),
++        _ => return Err(ReadError::WrongRequestLine),
++    };
++
++    Ok(HTTPVersion(major, minor))
++}
++
++/// Parses the request line of the request.
++/// eg. GET / HTTP/1.1
++fn parse_request_line(line: &str) -> Result<(Method, String, HTTPVersion), ReadError> {
++    let mut parts = line.split(' ');
++
++    let method = parts.next().and_then(|w| w.parse().ok());
++    let path = parts.next().map(ToOwned::to_owned);
++    let version = parts.next().and_then(|w| parse_http_version(w).ok());
++
++    method
++        .and_then(|method| Some((method, path?, version?)))
++        .ok_or(ReadError::WrongRequestLine)
++}
++
++#[cfg(test)]
++mod test {
++    #[test]
++    fn test_parse_request_line() {
++        let (method, path, ver) = super::parse_request_line("GET /hello HTTP/1.1").unwrap();
++
++        assert!(method == crate::Method::Get);
++        assert!(path == "/hello");
++        assert!(ver == crate::common::HTTPVersion(1, 1));
++
++        assert!(super::parse_request_line("GET /hello").is_err());
++        assert!(super::parse_request_line("qsd qsd qsd").is_err());
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/common.rs b/src-tauri/vendor/tiny_http-0.12.0/src/common.rs
+new file mode 100644
+index 0000000..473fd8d
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/common.rs
+@@ -0,0 +1,440 @@
++use ascii::{AsciiStr, AsciiString, FromAsciiError};
++use std::cmp::Ordering;
++use std::fmt::{self, Display, Formatter};
++use std::str::FromStr;
++
++/// Status code of a request or response.
++#[derive(Eq, PartialEq, Copy, Clone, Debug, Ord, PartialOrd)]
++pub struct StatusCode(pub u16);
++
++impl StatusCode {
++    /// Returns the default reason phrase for this status code.
++    /// For example the status code 404 corresponds to "Not Found".
++    pub fn default_reason_phrase(&self) -> &'static str {
++        match self.0 {
++            100 => "Continue",
++            101 => "Switching Protocols",
++            102 => "Processing",
++            103 => "Early Hints",
++
++            200 => "OK",
++            201 => "Created",
++            202 => "Accepted",
++            203 => "Non-Authoritative Information",
++            204 => "No Content",
++            205 => "Reset Content",
++            206 => "Partial Content",
++            207 => "Multi-Status",
++            208 => "Already Reported",
++            226 => "IM Used",
++
++            300 => "Multiple Choices",
++            301 => "Moved Permanently",
++            302 => "Found",
++            303 => "See Other",
++            304 => "Not Modified",
++            305 => "Use Proxy",
++            307 => "Temporary Redirect",
++            308 => "Permanent Redirect",
++
++            400 => "Bad Request",
++            401 => "Unauthorized",
++            402 => "Payment Required",
++            403 => "Forbidden",
++            404 => "Not Found",
++            405 => "Method Not Allowed",
++            406 => "Not Acceptable",
++            407 => "Proxy Authentication Required",
++            408 => "Request Timeout",
++            409 => "Conflict",
++            410 => "Gone",
++            411 => "Length Required",
++            412 => "Precondition Failed",
++            413 => "Payload Too Large",
++            414 => "URI Too Long",
++            415 => "Unsupported Media Type",
++            416 => "Range Not Satisfiable",
++            417 => "Expectation Failed",
++            421 => "Misdirected Request",
++            422 => "Unprocessable Entity",
++            423 => "Locked",
++            424 => "Failed Dependency",
++            426 => "Upgrade Required",
++            428 => "Precondition Required",
++            429 => "Too Many Requests",
++            431 => "Request Header Fields Too Large",
++            451 => "Unavailable For Legal Reasons",
++
++            500 => "Internal Server Error",
++            501 => "Not Implemented",
++            502 => "Bad Gateway",
++            503 => "Service Unavailable",
++            504 => "Gateway Timeout",
++            505 => "HTTP Version Not Supported",
++            506 => "Variant Also Negotiates",
++            507 => "Insufficient Storage",
++            508 => "Loop Detected",
++            510 => "Not Extended",
++            511 => "Network Authentication Required",
++            _ => "Unknown",
++        }
++    }
++}
++
++impl From<i8> for StatusCode {
++    fn from(in_code: i8) -> StatusCode {
++        StatusCode(in_code as u16)
++    }
++}
++
++impl From<u8> for StatusCode {
++    fn from(in_code: u8) -> StatusCode {
++        StatusCode(in_code as u16)
++    }
++}
++
++impl From<i16> for StatusCode {
++    fn from(in_code: i16) -> StatusCode {
++        StatusCode(in_code as u16)
++    }
++}
++
++impl From<u16> for StatusCode {
++    fn from(in_code: u16) -> StatusCode {
++        StatusCode(in_code)
++    }
++}
++
++impl From<i32> for StatusCode {
++    fn from(in_code: i32) -> StatusCode {
++        StatusCode(in_code as u16)
++    }
++}
++
++impl From<u32> for StatusCode {
++    fn from(in_code: u32) -> StatusCode {
++        StatusCode(in_code as u16)
++    }
++}
++
++impl AsRef<u16> for StatusCode {
++    fn as_ref(&self) -> &u16 {
++        &self.0
++    }
++}
++
++impl PartialEq<u16> for StatusCode {
++    fn eq(&self, other: &u16) -> bool {
++        &self.0 == other
++    }
++}
++
++impl PartialEq<StatusCode> for u16 {
++    fn eq(&self, other: &StatusCode) -> bool {
++        self == &other.0
++    }
++}
++
++impl PartialOrd<u16> for StatusCode {
++    fn partial_cmp(&self, other: &u16) -> Option<Ordering> {
++        self.0.partial_cmp(other)
++    }
++}
++
++impl PartialOrd<StatusCode> for u16 {
++    fn partial_cmp(&self, other: &StatusCode) -> Option<Ordering> {
++        self.partial_cmp(&other.0)
++    }
++}
++
++/// Represents a HTTP header.
++#[derive(Debug, Clone)]
++pub struct Header {
++    pub field: HeaderField,
++    pub value: AsciiString,
++}
++
++impl Header {
++    /// Builds a `Header` from two `Vec<u8>`s or two `&[u8]`s.
++    ///
++    /// Example:
++    ///
++    /// ```
++    /// let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/plain"[..]).unwrap();
++    /// ```
++    #[allow(clippy::result_unit_err)]
++    pub fn from_bytes<B1, B2>(header: B1, value: B2) -> Result<Header, ()>
++    where
++        B1: Into<Vec<u8>> + AsRef<[u8]>,
++        B2: Into<Vec<u8>> + AsRef<[u8]>,
++    {
++        let header = HeaderField::from_bytes(header).or(Err(()))?;
++        let value = AsciiString::from_ascii(value).or(Err(()))?;
++
++        Ok(Header {
++            field: header,
++            value,
++        })
++    }
++}
++
++impl FromStr for Header {
++    type Err = ();
++
++    fn from_str(input: &str) -> Result<Header, ()> {
++        let mut elems = input.splitn(2, ':');
++
++        let field = elems.next().and_then(|f| f.parse().ok()).ok_or(())?;
++        let value = elems
++            .next()
++            .and_then(|v| AsciiString::from_ascii(v.trim()).ok())
++            .ok_or(())?;
++
++        Ok(Header { field, value })
++    }
++}
++
++impl Display for Header {
++    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), fmt::Error> {
++        write!(formatter, "{}: {}", self.field, self.value.as_str())
++    }
++}
++
++/// Field of a header (eg. `Content-Type`, `Content-Length`, etc.)
++///
++/// Comparison between two `HeaderField`s ignores case.
++#[derive(Debug, Clone, Eq)]
++pub struct HeaderField(AsciiString);
++
++impl HeaderField {
++    pub fn from_bytes<B>(bytes: B) -> Result<HeaderField, FromAsciiError<B>>
++    where
++        B: Into<Vec<u8>> + AsRef<[u8]>,
++    {
++        AsciiString::from_ascii(bytes).map(HeaderField)
++    }
++
++    pub fn as_str(&self) -> &AsciiStr {
++        &self.0
++    }
++
++    pub fn equiv(&self, other: &'static str) -> bool {
++        other.eq_ignore_ascii_case(self.as_str().as_str())
++    }
++}
++
++impl FromStr for HeaderField {
++    type Err = ();
++
++    fn from_str(s: &str) -> Result<HeaderField, ()> {
++        if s.contains(char::is_whitespace) {
++            Err(())
++        } else {
++            AsciiString::from_ascii(s).map(HeaderField).map_err(|_| ())
++        }
++    }
++}
++
++impl Display for HeaderField {
++    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), fmt::Error> {
++        write!(formatter, "{}", self.0.as_str())
++    }
++}
++
++impl PartialEq for HeaderField {
++    fn eq(&self, other: &HeaderField) -> bool {
++        let self_str: &str = self.as_str().as_ref();
++        let other_str = other.as_str().as_ref();
++        self_str.eq_ignore_ascii_case(other_str)
++    }
++}
++
++/// HTTP request methods
++///
++/// As per [RFC 7231](https://tools.ietf.org/html/rfc7231#section-4.1) and
++/// [RFC 5789](https://tools.ietf.org/html/rfc5789)
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub enum Method {
++    /// `GET`
++    Get,
++
++    /// `HEAD`
++    Head,
++
++    /// `POST`
++    Post,
++
++    /// `PUT`
++    Put,
++
++    /// `DELETE`
++    Delete,
++
++    /// `CONNECT`
++    Connect,
++
++    /// `OPTIONS`
++    Options,
++
++    /// `TRACE`
++    Trace,
++
++    /// `PATCH`
++    Patch,
++
++    /// Request methods not standardized by the IETF
++    NonStandard(AsciiString),
++}
++
++impl Method {
++    pub fn as_str(&self) -> &str {
++        match *self {
++            Method::Get => "GET",
++            Method::Head => "HEAD",
++            Method::Post => "POST",
++            Method::Put => "PUT",
++            Method::Delete => "DELETE",
++            Method::Connect => "CONNECT",
++            Method::Options => "OPTIONS",
++            Method::Trace => "TRACE",
++            Method::Patch => "PATCH",
++            Method::NonStandard(ref s) => s.as_str(),
++        }
++    }
++}
++
++impl FromStr for Method {
++    type Err = ();
++
++    fn from_str(s: &str) -> Result<Method, ()> {
++        Ok(match s {
++            "GET" => Method::Get,
++            "HEAD" => Method::Head,
++            "POST" => Method::Post,
++            "PUT" => Method::Put,
++            "DELETE" => Method::Delete,
++            "CONNECT" => Method::Connect,
++            "OPTIONS" => Method::Options,
++            "TRACE" => Method::Trace,
++            "PATCH" => Method::Patch,
++            s => {
++                let ascii_string = AsciiString::from_ascii(s).map_err(|_| ())?;
++                Method::NonStandard(ascii_string)
++            }
++        })
++    }
++}
++
++impl Display for Method {
++    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), fmt::Error> {
++        write!(formatter, "{}", self.as_str())
++    }
++}
++
++/// HTTP version (usually 1.0 or 1.1).
++#[allow(clippy::upper_case_acronyms)]
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct HTTPVersion(pub u8, pub u8);
++
++impl Display for HTTPVersion {
++    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), fmt::Error> {
++        write!(formatter, "{}.{}", self.0, self.1)
++    }
++}
++
++impl Ord for HTTPVersion {
++    fn cmp(&self, other: &Self) -> Ordering {
++        let HTTPVersion(my_major, my_minor) = *self;
++        let HTTPVersion(other_major, other_minor) = *other;
++
++        if my_major != other_major {
++            return my_major.cmp(&other_major);
++        }
++
++        my_minor.cmp(&other_minor)
++    }
++}
++
++impl PartialOrd for HTTPVersion {
++    fn partial_cmp(&self, other: &HTTPVersion) -> Option<Ordering> {
++        Some(self.cmp(other))
++    }
++}
++
++impl PartialEq<(u8, u8)> for HTTPVersion {
++    fn eq(&self, &(major, minor): &(u8, u8)) -> bool {
++        self.eq(&HTTPVersion(major, minor))
++    }
++}
++
++impl PartialEq<HTTPVersion> for (u8, u8) {
++    fn eq(&self, other: &HTTPVersion) -> bool {
++        let &(major, minor) = self;
++        HTTPVersion(major, minor).eq(other)
++    }
++}
++
++impl PartialOrd<(u8, u8)> for HTTPVersion {
++    fn partial_cmp(&self, &(major, minor): &(u8, u8)) -> Option<Ordering> {
++        self.partial_cmp(&HTTPVersion(major, minor))
++    }
++}
++
++impl PartialOrd<HTTPVersion> for (u8, u8) {
++    fn partial_cmp(&self, other: &HTTPVersion) -> Option<Ordering> {
++        let &(major, minor) = self;
++        HTTPVersion(major, minor).partial_cmp(other)
++    }
++}
++
++impl From<(u8, u8)> for HTTPVersion {
++    fn from((major, minor): (u8, u8)) -> HTTPVersion {
++        HTTPVersion(major, minor)
++    }
++}
++
++#[cfg(test)]
++mod test {
++    use super::Header;
++    use httpdate::HttpDate;
++    use std::time::{Duration, SystemTime};
++
++    #[test]
++    fn test_parse_header() {
++        let header: Header = "Content-Type: text/html".parse().unwrap();
++
++        assert!(header.field.equiv(&"content-type"));
++        assert!(header.value.as_str() == "text/html");
++
++        assert!("hello world".parse::<Header>().is_err());
++    }
++
++    #[test]
++    fn formats_date_correctly() {
++        let http_date = HttpDate::from(SystemTime::UNIX_EPOCH + Duration::from_secs(420895020));
++
++        assert_eq!(http_date.to_string(), "Wed, 04 May 1983 11:17:00 GMT")
++    }
++
++    #[test]
++    fn test_parse_header_with_doublecolon() {
++        let header: Header = "Time: 20: 34".parse().unwrap();
++
++        assert!(header.field.equiv(&"time"));
++        assert!(header.value.as_str() == "20: 34");
++    }
++
++    // This tests reslstance to RUSTSEC-2020-0031: "HTTP Request smuggling
++    // through malformed Transfer Encoding headers"
++    // (https://rustsec.org/advisories/RUSTSEC-2020-0031.html).
++    #[test]
++    fn test_strict_headers() {
++        assert!("Transfer-Encoding : chunked".parse::<Header>().is_err());
++        assert!(" Transfer-Encoding: chunked".parse::<Header>().is_err());
++        assert!("Transfer Encoding: chunked".parse::<Header>().is_err());
++        assert!(" Transfer\tEncoding : chunked".parse::<Header>().is_err());
++        assert!("Transfer-Encoding: chunked".parse::<Header>().is_ok());
++        assert!("Transfer-Encoding: chunked ".parse::<Header>().is_ok());
++        assert!("Transfer-Encoding:   chunked ".parse::<Header>().is_ok());
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/connection.rs b/src-tauri/vendor/tiny_http-0.12.0/src/connection.rs
+new file mode 100644
+index 0000000..6d161cd
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/connection.rs
+@@ -0,0 +1,194 @@
++//! Abstractions of Tcp and Unix socket types
++
++#[cfg(unix)]
++use std::os::unix::net as unix_net;
++use std::{
++    net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
++    path::PathBuf,
++};
++
++/// Unified listener. Either a [`TcpListener`] or [`std::os::unix::net::UnixListener`]
++pub enum Listener {
++    Tcp(TcpListener),
++    #[cfg(unix)]
++    Unix(unix_net::UnixListener),
++}
++impl Listener {
++    pub(crate) fn local_addr(&self) -> std::io::Result<ListenAddr> {
++        match self {
++            Self::Tcp(l) => l.local_addr().map(ListenAddr::from),
++            #[cfg(unix)]
++            Self::Unix(l) => l.local_addr().map(ListenAddr::from),
++        }
++    }
++
++    pub(crate) fn accept(&self) -> std::io::Result<(Connection, Option<SocketAddr>)> {
++        match self {
++            Self::Tcp(l) => l
++                .accept()
++                .map(|(conn, addr)| (Connection::from(conn), Some(addr))),
++            #[cfg(unix)]
++            Self::Unix(l) => l.accept().map(|(conn, _)| (Connection::from(conn), None)),
++        }
++    }
++}
++impl From<TcpListener> for Listener {
++    fn from(s: TcpListener) -> Self {
++        Self::Tcp(s)
++    }
++}
++#[cfg(unix)]
++impl From<unix_net::UnixListener> for Listener {
++    fn from(s: unix_net::UnixListener) -> Self {
++        Self::Unix(s)
++    }
++}
++
++/// Unified connection. Either a [`TcpStream`] or [`std::os::unix::net::UnixStream`].
++#[derive(Debug)]
++pub(crate) enum Connection {
++    Tcp(TcpStream),
++    #[cfg(unix)]
++    Unix(unix_net::UnixStream),
++}
++impl std::io::Read for Connection {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        match self {
++            Self::Tcp(s) => s.read(buf),
++            #[cfg(unix)]
++            Self::Unix(s) => s.read(buf),
++        }
++    }
++}
++impl std::io::Write for Connection {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        match self {
++            Self::Tcp(s) => s.write(buf),
++            #[cfg(unix)]
++            Self::Unix(s) => s.write(buf),
++        }
++    }
++
++    fn flush(&mut self) -> std::io::Result<()> {
++        match self {
++            Self::Tcp(s) => s.flush(),
++            #[cfg(unix)]
++            Self::Unix(s) => s.flush(),
++        }
++    }
++}
++impl Connection {
++    /// Gets the peer's address. Some for TCP, None for Unix sockets.
++    pub(crate) fn peer_addr(&mut self) -> std::io::Result<Option<SocketAddr>> {
++        match self {
++            Self::Tcp(s) => s.peer_addr().map(Some),
++            #[cfg(unix)]
++            Self::Unix(_) => Ok(None),
++        }
++    }
++
++    pub(crate) fn shutdown(&self, how: Shutdown) -> std::io::Result<()> {
++        match self {
++            Self::Tcp(s) => s.shutdown(how),
++            #[cfg(unix)]
++            Self::Unix(s) => s.shutdown(how),
++        }
++    }
++
++    pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
++        match self {
++            Self::Tcp(s) => s.try_clone().map(Self::from),
++            #[cfg(unix)]
++            Self::Unix(s) => s.try_clone().map(Self::from),
++        }
++    }
++}
++impl From<TcpStream> for Connection {
++    fn from(s: TcpStream) -> Self {
++        Self::Tcp(s)
++    }
++}
++#[cfg(unix)]
++impl From<unix_net::UnixStream> for Connection {
++    fn from(s: unix_net::UnixStream) -> Self {
++        Self::Unix(s)
++    }
++}
++
++#[derive(Debug, Clone)]
++pub enum ConfigListenAddr {
++    IP(Vec<SocketAddr>),
++    #[cfg(unix)]
++    // TODO: use SocketAddr when bind_addr is stabilized
++    Unix(std::path::PathBuf),
++}
++impl ConfigListenAddr {
++    pub fn from_socket_addrs<A: ToSocketAddrs>(addrs: A) -> std::io::Result<Self> {
++        addrs.to_socket_addrs().map(|it| Self::IP(it.collect()))
++    }
++
++    #[cfg(unix)]
++    pub fn unix_from_path<P: Into<PathBuf>>(path: P) -> Self {
++        Self::Unix(path.into())
++    }
++
++    pub(crate) fn bind(&self) -> std::io::Result<Listener> {
++        match self {
++            Self::IP(a) => TcpListener::bind(a.as_slice()).map(Listener::from),
++            #[cfg(unix)]
++            Self::Unix(a) => unix_net::UnixListener::bind(a).map(Listener::from),
++        }
++    }
++}
++
++/// Unified listen socket address. Either a [`SocketAddr`] or [`std::os::unix::net::SocketAddr`].
++#[derive(Debug, Clone)]
++pub enum ListenAddr {
++    IP(SocketAddr),
++    #[cfg(unix)]
++    Unix(unix_net::SocketAddr),
++}
++impl ListenAddr {
++    pub fn to_ip(self) -> Option<SocketAddr> {
++        match self {
++            Self::IP(s) => Some(s),
++            #[cfg(unix)]
++            Self::Unix(_) => None,
++        }
++    }
++
++    /// Gets the Unix socket address.
++    ///
++    /// This is also available on non-Unix platforms, for ease of use, but always returns `None`.
++    #[cfg(unix)]
++    pub fn to_unix(self) -> Option<unix_net::SocketAddr> {
++        match self {
++            Self::IP(_) => None,
++            Self::Unix(s) => Some(s),
++        }
++    }
++    #[cfg(not(unix))]
++    pub fn to_unix(self) -> Option<SocketAddr> {
++        None
++    }
++}
++impl From<SocketAddr> for ListenAddr {
++    fn from(s: SocketAddr) -> Self {
++        Self::IP(s)
++    }
++}
++#[cfg(unix)]
++impl From<unix_net::SocketAddr> for ListenAddr {
++    fn from(s: unix_net::SocketAddr) -> Self {
++        Self::Unix(s)
++    }
++}
++impl std::fmt::Display for ListenAddr {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::IP(s) => s.fmt(f),
++            #[cfg(unix)]
++            Self::Unix(s) => std::fmt::Debug::fmt(s, f),
++        }
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/lib.rs b/src-tauri/vendor/tiny_http-0.12.0/src/lib.rs
+new file mode 100644
+index 0000000..b65697c
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/lib.rs
+@@ -0,0 +1,447 @@
++//! # Simple usage
++//!
++//! ## Creating the server
++//!
++//! The easiest way to create a server is to call `Server::http()`.
++//!
++//! The `http()` function returns an `IoResult<Server>` which will return an error
++//! in the case where the server creation fails (for example if the listening port is already
++//! occupied).
++//!
++//! ```no_run
++//! let server = tiny_http::Server::http("0.0.0.0:0").unwrap();
++//! ```
++//!
++//! A newly-created `Server` will immediately start listening for incoming connections and HTTP
++//! requests.
++//!
++//! ## Receiving requests
++//!
++//! Calling `server.recv()` will block until the next request is available.
++//! This function returns an `IoResult<Request>`, so you need to handle the possible errors.
++//!
++//! ```no_run
++//! # let server = tiny_http::Server::http("0.0.0.0:0").unwrap();
++//!
++//! loop {
++//!     // blocks until the next request is received
++//!     let request = match server.recv() {
++//!         Ok(rq) => rq,
++//!         Err(e) => { println!("error: {}", e); break }
++//!     };
++//!
++//!     // do something with the request
++//!     // ...
++//! }
++//! ```
++//!
++//! In a real-case scenario, you will probably want to spawn multiple worker tasks and call
++//! `server.recv()` on all of them. Like this:
++//!
++//! ```no_run
++//! # use std::sync::Arc;
++//! # use std::thread;
++//! # let server = tiny_http::Server::http("0.0.0.0:0").unwrap();
++//! let server = Arc::new(server);
++//! let mut guards = Vec::with_capacity(4);
++//!
++//! for _ in (0 .. 4) {
++//!     let server = server.clone();
++//!
++//!     let guard = thread::spawn(move || {
++//!         loop {
++//!             let rq = server.recv().unwrap();
++//!
++//!             // ...
++//!         }
++//!     });
++//!
++//!     guards.push(guard);
++//! }
++//! ```
++//!
++//! If you don't want to block, you can call `server.try_recv()` instead.
++//!
++//! ## Handling requests
++//!
++//! The `Request` object returned by `server.recv()` contains informations about the client's request.
++//! The most useful methods are probably `request.method()` and `request.url()` which return
++//! the requested method (`GET`, `POST`, etc.) and url.
++//!
++//! To handle a request, you need to create a `Response` object. See the docs of this object for
++//! more infos. Here is an example of creating a `Response` from a file:
++//!
++//! ```no_run
++//! # use std::fs::File;
++//! # use std::path::Path;
++//! let response = tiny_http::Response::from_file(File::open(&Path::new("image.png")).unwrap());
++//! ```
++//!
++//! All that remains to do is call `request.respond()`:
++//!
++//! ```no_run
++//! # use std::fs::File;
++//! # use std::path::Path;
++//! # let server = tiny_http::Server::http("0.0.0.0:0").unwrap();
++//! # let request = server.recv().unwrap();
++//! # let response = tiny_http::Response::from_file(File::open(&Path::new("image.png")).unwrap());
++//! let _ = request.respond(response);
++//! ```
++#![forbid(unsafe_code)]
++#![deny(rust_2018_idioms)]
++#![allow(clippy::match_like_matches_macro)]
++// codex-switcher: vendored third-party code; keep our warning count unaffected.
++#![allow(warnings, clippy::all)]
++
++#[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++use zeroize::Zeroizing;
++
++use std::error::Error;
++use std::io::Error as IoError;
++use std::io::ErrorKind as IoErrorKind;
++use std::io::Result as IoResult;
++use std::net::{Shutdown, TcpStream, ToSocketAddrs};
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::Ordering::Relaxed;
++use std::sync::mpsc;
++use std::sync::Arc;
++use std::thread;
++use std::time::Duration;
++
++use client::ClientConnection;
++use connection::Connection;
++use util::MessagesQueue;
++
++pub use common::{HTTPVersion, Header, HeaderField, Method, StatusCode};
++pub use connection::{ConfigListenAddr, ListenAddr, Listener};
++pub use request::{ReadWrite, Request};
++pub use response::{Response, ResponseBox};
++pub use test::TestRequest;
++
++mod client;
++mod common;
++mod connection;
++mod request;
++mod response;
++mod ssl;
++mod test;
++mod util;
++
++/// The main class of this library.
++///
++/// Destroying this object will immediately close the listening socket and the reading
++///  part of all the client's connections. Requests that have already been returned by
++///  the `recv()` function will not close and the responses will be transferred to the client.
++pub struct Server {
++    // should be false as long as the server exists
++    // when set to true, all the subtasks will close within a few hundreds ms
++    close: Arc<AtomicBool>,
++
++    // queue for messages received by child threads
++    messages: Arc<MessagesQueue<Message>>,
++
++    // result of TcpListener::local_addr()
++    listening_addr: ListenAddr,
++}
++
++enum Message {
++    Error(IoError),
++    NewRequest(Request),
++}
++
++impl From<IoError> for Message {
++    fn from(e: IoError) -> Message {
++        Message::Error(e)
++    }
++}
++
++impl From<Request> for Message {
++    fn from(rq: Request) -> Message {
++        Message::NewRequest(rq)
++    }
++}
++
++// this trait is to make sure that Server implements Share and Send
++#[doc(hidden)]
++trait MustBeShareDummy: Sync + Send {}
++#[doc(hidden)]
++impl MustBeShareDummy for Server {}
++
++pub struct IncomingRequests<'a> {
++    server: &'a Server,
++}
++
++/// Represents the parameters required to create a server.
++#[derive(Debug, Clone)]
++pub struct ServerConfig {
++    /// The addresses to try to listen to.
++    pub addr: ConfigListenAddr,
++
++    /// If `Some`, then the server will use SSL to encode the communications.
++    pub ssl: Option<SslConfig>,
++}
++
++/// Configuration of the server for SSL.
++#[derive(Debug, Clone)]
++pub struct SslConfig {
++    /// Contains the public certificate to send to clients.
++    pub certificate: Vec<u8>,
++    /// Contains the ultra-secret private key used to decode communications.
++    pub private_key: Vec<u8>,
++}
++
++impl Server {
++    /// Shortcut for a simple server on a specific address.
++    #[inline]
++    pub fn http<A>(addr: A) -> Result<Server, Box<dyn Error + Send + Sync + 'static>>
++    where
++        A: ToSocketAddrs,
++    {
++        Server::new(ServerConfig {
++            addr: ConfigListenAddr::from_socket_addrs(addr)?,
++            ssl: None,
++        })
++    }
++
++    /// Shortcut for an HTTPS server on a specific address.
++    #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++    #[inline]
++    pub fn https<A>(
++        addr: A,
++        config: SslConfig,
++    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>>
++    where
++        A: ToSocketAddrs,
++    {
++        Server::new(ServerConfig {
++            addr: ConfigListenAddr::from_socket_addrs(addr)?,
++            ssl: Some(config),
++        })
++    }
++
++    #[cfg(unix)]
++    #[inline]
++    /// Shortcut for a UNIX socket server at a specific path
++    pub fn http_unix(
++        path: &std::path::Path,
++    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
++        Server::new(ServerConfig {
++            addr: ConfigListenAddr::unix_from_path(path),
++            ssl: None,
++        })
++    }
++
++    /// Builds a new server that listens on the specified address.
++    pub fn new(config: ServerConfig) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
++        let listener = config.addr.bind()?;
++        Self::from_listener(listener, config.ssl)
++    }
++
++    /// Builds a new server using the specified TCP listener.
++    ///
++    /// This is useful if you've constructed TcpListener using some less usual method
++    /// such as from systemd. For other cases, you probably want the `new()` function.
++    pub fn from_listener<L: Into<Listener>>(
++        listener: L,
++        ssl_config: Option<SslConfig>,
++    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
++        let listener = listener.into();
++        // building the "close" variable
++        let close_trigger = Arc::new(AtomicBool::new(false));
++
++        // building the TcpListener
++        let (server, local_addr) = {
++            let local_addr = listener.local_addr()?;
++            log::debug!("Server listening on {}", local_addr);
++            (listener, local_addr)
++        };
++
++        // building the SSL capabilities
++        #[cfg(all(feature = "ssl-openssl", feature = "ssl-rustls"))]
++        compile_error!(
++            "Features 'ssl-openssl' and 'ssl-rustls' must not be enabled at the same time"
++        );
++        #[cfg(not(any(feature = "ssl-openssl", feature = "ssl-rustls")))]
++        type SslContext = ();
++        #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++        type SslContext = crate::ssl::SslContextImpl;
++        let ssl: Option<SslContext> = {
++            match ssl_config {
++                #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++                Some(config) => Some(SslContext::from_pem(
++                    config.certificate,
++                    Zeroizing::new(config.private_key),
++                )?),
++                #[cfg(not(any(feature = "ssl-openssl", feature = "ssl-rustls")))]
++                Some(_) => return Err(
++                    "Building a server with SSL requires enabling the `ssl` feature in tiny-http"
++                        .into(),
++                ),
++                None => None,
++            }
++        };
++
++        // creating a task where server.accept() is continuously called
++        // and ClientConnection objects are pushed in the messages queue
++        let messages = MessagesQueue::with_capacity(8);
++
++        let inside_close_trigger = close_trigger.clone();
++        let inside_messages = messages.clone();
++        thread::spawn(move || {
++            // a tasks pool is used to dispatch the connections into threads
++            let tasks_pool = util::TaskPool::new();
++
++            log::debug!("Running accept thread");
++            while !inside_close_trigger.load(Relaxed) {
++                let new_client = match server.accept() {
++                    Ok((sock, _)) => {
++                        use util::RefinedTcpStream;
++                        let (read_closable, write_closable) = match ssl {
++                            None => RefinedTcpStream::new(sock),
++                            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++                            Some(ref ssl) => {
++                                // trying to apply SSL over the connection
++                                // if an error occurs, we just close the socket and resume listening
++                                let sock = match ssl.accept(sock) {
++                                    Ok(s) => s,
++                                    Err(_) => continue,
++                                };
++
++                                RefinedTcpStream::new(sock)
++                            }
++                            #[cfg(not(any(feature = "ssl-openssl", feature = "ssl-rustls")))]
++                            Some(ref _ssl) => unreachable!(),
++                        };
++
++                        Ok(ClientConnection::new(write_closable, read_closable))
++                    }
++                    Err(e) => Err(e),
++                };
++
++                match new_client {
++                    Ok(client) => {
++                        let messages = inside_messages.clone();
++                        let mut client = Some(client);
++                        tasks_pool.spawn(Box::new(move || {
++                            if let Some(client) = client.take() {
++                                // Synchronization is needed for HTTPS requests to avoid a deadlock
++                                if client.secure() {
++                                    let (sender, receiver) = mpsc::channel();
++                                    for rq in client {
++                                        messages.push(rq.with_notify_sender(sender.clone()).into());
++                                        receiver.recv().unwrap();
++                                    }
++                                } else {
++                                    for rq in client {
++                                        messages.push(rq.into());
++                                    }
++                                }
++                            }
++                        }));
++                    }
++
++                    Err(e) => {
++                        log::error!("Error accepting new client: {}", e);
++                        inside_messages.push(e.into());
++                        break;
++                    }
++                }
++            }
++            log::debug!("Terminating accept thread");
++        });
++
++        // result
++        Ok(Server {
++            messages,
++            close: close_trigger,
++            listening_addr: local_addr,
++        })
++    }
++
++    /// Returns an iterator for all the incoming requests.
++    ///
++    /// The iterator will return `None` if the server socket is shutdown.
++    #[inline]
++    pub fn incoming_requests(&self) -> IncomingRequests<'_> {
++        IncomingRequests { server: self }
++    }
++
++    /// Returns the address the server is listening to.
++    #[inline]
++    pub fn server_addr(&self) -> ListenAddr {
++        self.listening_addr.clone()
++    }
++
++    /// Returns the number of clients currently connected to the server.
++    pub fn num_connections(&self) -> usize {
++        unimplemented!()
++        //self.requests_receiver.lock().len()
++    }
++
++    /// Blocks until an HTTP request has been submitted and returns it.
++    pub fn recv(&self) -> IoResult<Request> {
++        match self.messages.pop() {
++            Some(Message::Error(err)) => Err(err),
++            Some(Message::NewRequest(rq)) => Ok(rq),
++            None => Err(IoError::new(IoErrorKind::Other, "thread unblocked")),
++        }
++    }
++
++    /// Same as `recv()` but doesn't block longer than timeout
++    pub fn recv_timeout(&self, timeout: Duration) -> IoResult<Option<Request>> {
++        match self.messages.pop_timeout(timeout) {
++            Some(Message::Error(err)) => Err(err),
++            Some(Message::NewRequest(rq)) => Ok(Some(rq)),
++            None => Ok(None),
++        }
++    }
++
++    /// Same as `recv()` but doesn't block.
++    pub fn try_recv(&self) -> IoResult<Option<Request>> {
++        match self.messages.try_pop() {
++            Some(Message::Error(err)) => Err(err),
++            Some(Message::NewRequest(rq)) => Ok(Some(rq)),
++            None => Ok(None),
++        }
++    }
++
++    /// Unblock thread stuck in recv() or incoming_requests().
++    /// If there are several such threads, only one is unblocked.
++    /// This method allows graceful shutdown of server.
++    pub fn unblock(&self) {
++        self.messages.unblock();
++    }
++}
++
++impl Iterator for IncomingRequests<'_> {
++    type Item = Request;
++    fn next(&mut self) -> Option<Request> {
++        self.server.recv().ok()
++    }
++}
++
++impl Drop for Server {
++    fn drop(&mut self) {
++        self.close.store(true, Relaxed);
++        // Connect briefly to ourselves to unblock the accept thread
++        let maybe_stream = match &self.listening_addr {
++            ListenAddr::IP(addr) => TcpStream::connect(addr).map(Connection::from),
++            #[cfg(unix)]
++            ListenAddr::Unix(addr) => {
++                // TODO: use connect_addr when its stabilized.
++                let path = addr.as_pathname().unwrap();
++                std::os::unix::net::UnixStream::connect(path).map(Connection::from)
++            }
++        };
++        if let Ok(stream) = maybe_stream {
++            let _ = stream.shutdown(Shutdown::Both);
++        }
++
++        #[cfg(unix)]
++        if let ListenAddr::Unix(addr) = &self.listening_addr {
++            if let Some(path) = addr.as_pathname() {
++                let _ = std::fs::remove_file(path);
++            }
++        }
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/request.rs b/src-tauri/vendor/tiny_http-0.12.0/src/request.rs
+new file mode 100644
+index 0000000..531d6aa
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/request.rs
+@@ -0,0 +1,518 @@
++use std::io::Error as IoError;
++use std::io::{self, Cursor, ErrorKind, Read, Write};
++
++use std::fmt;
++use std::net::SocketAddr;
++use std::str::FromStr;
++
++use std::sync::mpsc::Sender;
++
++use crate::util::{EqualReader, FusedReader};
++use crate::{HTTPVersion, Header, Method, Response, StatusCode};
++use chunked_transfer::Decoder;
++
++/// Represents an HTTP request made by a client.
++///
++/// A `Request` object is what is produced by the server, and is your what
++/// your code must analyse and answer.
++///
++/// This object implements the `Send` trait, therefore you can dispatch your requests to
++/// worker threads.
++///
++/// # Pipelining
++///
++/// If a client sends multiple requests in a row (without waiting for the response), then you will
++/// get multiple `Request` objects simultaneously. This is called *requests pipelining*.
++/// Tiny-http automatically reorders the responses so that you don't need to worry about the order
++/// in which you call `respond` or `into_writer`.
++///
++/// This mechanic is disabled if:
++///
++///  - The body of a request is large enough (handling requires pipelining requires storing the
++///    body of the request in a buffer ; if the body is too big, tiny-http will avoid doing that)
++///  - A request sends a `Expect: 100-continue` header (which means that the client waits to
++///    know whether its body will be processed before sending it)
++///  - A request sends a `Connection: close` header or `Connection: upgrade` header (used for
++///    websockets), which indicates that this is the last request that will be received on this
++///    connection
++///
++/// # Automatic cleanup
++///
++/// If a `Request` object is destroyed without `into_writer` or `respond` being called,
++/// an empty response with a 500 status code (internal server error) will automatically be
++/// sent back to the client.
++/// This means that if your code fails during the handling of a request, this "internal server
++/// error" response will automatically be sent during the stack unwinding.
++///
++/// # Testing
++///
++/// If you want to build fake requests to test your server, use [`TestRequest`](crate::test::TestRequest).
++pub struct Request {
++    // where to read the body from
++    data_reader: Option<Box<dyn Read + Send + 'static>>,
++
++    // if this writer is empty, then the request has been answered
++    response_writer: Option<Box<dyn Write + Send + 'static>>,
++
++    remote_addr: Option<SocketAddr>,
++
++    // true if HTTPS, false if HTTP
++    secure: bool,
++
++    method: Method,
++
++    path: String,
++
++    http_version: HTTPVersion,
++
++    headers: Vec<Header>,
++
++    body_length: Option<usize>,
++
++    // true if a `100 Continue` response must be sent when `as_reader()` is called
++    must_send_continue: bool,
++
++    // If Some, a message must be sent after responding
++    notify_when_responded: Option<Sender<()>>,
++}
++
++struct NotifyOnDrop<R> {
++    sender: Sender<()>,
++    inner: R,
++}
++
++impl<R: Read> Read for NotifyOnDrop<R> {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        self.inner.read(buf)
++    }
++}
++impl<R: Write> Write for NotifyOnDrop<R> {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        self.inner.write(buf)
++    }
++    fn flush(&mut self) -> io::Result<()> {
++        self.inner.flush()
++    }
++}
++impl<R> Drop for NotifyOnDrop<R> {
++    fn drop(&mut self) {
++        self.sender.send(()).unwrap();
++    }
++}
++
++/// Error that can happen when building a `Request` object.
++#[derive(Debug)]
++pub enum RequestCreationError {
++    /// The client sent an `Expect` header that was not recognized by tiny-http.
++    ExpectationFailed,
++
++    /// Error while reading data from the socket during the creation of the `Request`.
++    CreationIoError(IoError),
++}
++
++impl From<IoError> for RequestCreationError {
++    fn from(err: IoError) -> RequestCreationError {
++        RequestCreationError::CreationIoError(err)
++    }
++}
++
++/// Builds a new request.
++///
++/// After the request line and headers have been read from the socket, a new `Request` object
++/// is built.
++///
++/// You must pass a `Read` that will allow the `Request` object to read from the incoming data.
++/// It is the responsibility of the `Request` to read only the data of the request and not further.
++///
++/// The `Write` object will be used by the `Request` to write the response.
++#[allow(clippy::too_many_arguments)]
++pub fn new_request<R, W>(
++    secure: bool,
++    method: Method,
++    path: String,
++    version: HTTPVersion,
++    headers: Vec<Header>,
++    remote_addr: Option<SocketAddr>,
++    mut source_data: R,
++    writer: W,
++) -> Result<Request, RequestCreationError>
++where
++    R: Read + Send + 'static,
++    W: Write + Send + 'static,
++{
++    // finding the transfer-encoding header
++    let transfer_encoding = headers
++        .iter()
++        .find(|h: &&Header| h.field.equiv("Transfer-Encoding"))
++        .map(|h| h.value.clone());
++
++    // finding the content-length header
++    let content_length = if transfer_encoding.is_some() {
++        // if transfer-encoding is specified, the Content-Length
++        // header must be ignored (RFC2616 #4.4)
++        None
++    } else {
++        headers
++            .iter()
++            .find(|h: &&Header| h.field.equiv("Content-Length"))
++            .and_then(|h| FromStr::from_str(h.value.as_str()).ok())
++    };
++
++    // true if the client sent a `Expect: 100-continue` header
++    let expects_continue = {
++        match headers
++            .iter()
++            .find(|h: &&Header| h.field.equiv("Expect"))
++            .map(|h| h.value.as_str())
++        {
++            None => false,
++            Some(v) if v.eq_ignore_ascii_case("100-continue") => true,
++            _ => return Err(RequestCreationError::ExpectationFailed),
++        }
++    };
++
++    // true if the client sent a `Connection: upgrade` header
++    let connection_upgrade = {
++        match headers
++            .iter()
++            .find(|h: &&Header| h.field.equiv("Connection"))
++            .map(|h| h.value.as_str())
++        {
++            Some(v) if v.to_ascii_lowercase().contains("upgrade") => true,
++            _ => false,
++        }
++    };
++
++    // we wrap `source_data` around a reading whose nature depends on the transfer-encoding and
++    // content-length headers
++    let reader = if connection_upgrade {
++        // if we have a `Connection: upgrade`, always keeping the whole reader
++        Box::new(source_data) as Box<dyn Read + Send + 'static>
++    } else if let Some(content_length) = content_length {
++        if content_length == 0 {
++            Box::new(io::empty()) as Box<dyn Read + Send + 'static>
++        } else if content_length <= 1024 && !expects_continue {
++            // if the content-length is small enough, we just read everything into a buffer
++
++            let mut buffer = vec![0; content_length];
++            let mut offset = 0;
++
++            while offset != content_length {
++                let read = source_data.read(&mut buffer[offset..])?;
++                if read == 0 {
++                    // the socket returned EOF, but we were before the expected content-length
++                    // aborting
++                    let info = "Connection has been closed before we received enough data";
++                    let err = IoError::new(ErrorKind::ConnectionAborted, info);
++                    return Err(RequestCreationError::CreationIoError(err));
++                }
++
++                offset += read;
++            }
++
++            Box::new(Cursor::new(buffer)) as Box<dyn Read + Send + 'static>
++        } else {
++            let (data_reader, _) = EqualReader::new(source_data, content_length); // TODO:
++            Box::new(FusedReader::new(data_reader)) as Box<dyn Read + Send + 'static>
++        }
++    } else if transfer_encoding.is_some() {
++        // if a transfer-encoding was specified, then "chunked" is ALWAYS applied
++        // over the message (RFC2616 #3.6)
++        Box::new(FusedReader::new(Decoder::new(source_data))) as Box<dyn Read + Send + 'static>
++    } else {
++        // if we have neither a Content-Length nor a Transfer-Encoding,
++        // assuming that we have no data
++        // TODO: could also be multipart/byteranges
++        Box::new(io::empty()) as Box<dyn Read + Send + 'static>
++    };
++
++    Ok(Request {
++        data_reader: Some(reader),
++        response_writer: Some(Box::new(writer) as Box<dyn Write + Send + 'static>),
++        remote_addr,
++        secure,
++        method,
++        path,
++        http_version: version,
++        headers,
++        body_length: content_length,
++        must_send_continue: expects_continue,
++        notify_when_responded: None,
++    })
++}
++
++impl Request {
++    /// Returns true if the request was made through HTTPS.
++    #[inline]
++    pub fn secure(&self) -> bool {
++        self.secure
++    }
++
++    /// Returns the method requested by the client (eg. `GET`, `POST`, etc.).
++    #[inline]
++    pub fn method(&self) -> &Method {
++        &self.method
++    }
++
++    /// Returns the resource requested by the client.
++    #[inline]
++    pub fn url(&self) -> &str {
++        &self.path
++    }
++
++    /// Returns a list of all headers sent by the client.
++    #[inline]
++    pub fn headers(&self) -> &[Header] {
++        &self.headers
++    }
++
++    /// Returns the HTTP version of the request.
++    #[inline]
++    pub fn http_version(&self) -> &HTTPVersion {
++        &self.http_version
++    }
++
++    /// Returns the length of the body in bytes.
++    ///
++    /// Returns `None` if the length is unknown.
++    #[inline]
++    pub fn body_length(&self) -> Option<usize> {
++        self.body_length
++    }
++
++    /// Returns the address of the client that sent this request.
++    ///
++    /// The address is always `Some` for TCP listeners, but always `None` for UNIX listeners
++    /// (as the remote address of a UNIX client is almost always unnamed).
++    ///
++    /// Note that this is gathered from the socket. If you receive the request from a proxy,
++    /// this function will return the address of the proxy and not the address of the actual
++    /// user.
++    #[inline]
++    pub fn remote_addr(&self) -> Option<&SocketAddr> {
++        self.remote_addr.as_ref()
++    }
++
++    /// Sends a response with a `Connection: upgrade` header, then turns the `Request` into a `Stream`.
++    ///
++    /// The main purpose of this function is to support websockets.
++    /// If you detect that the request wants to use some kind of protocol upgrade, you can
++    ///  call this function to obtain full control of the socket stream.
++    ///
++    /// If you call this on a non-websocket request, tiny-http will wait until this `Stream` object
++    ///  is destroyed before continuing to read or write on the socket. Therefore you should always
++    ///  destroy it as soon as possible.
++    pub fn upgrade<R: Read>(
++        mut self,
++        protocol: &str,
++        response: Response<R>,
++    ) -> Box<dyn ReadWrite + Send> {
++        use crate::util::CustomStream;
++
++        response
++            .raw_print(
++                self.response_writer.as_mut().unwrap().by_ref(),
++                self.http_version.clone(),
++                &self.headers,
++                false,
++                Some(protocol),
++            )
++            .ok(); // TODO: unused result
++
++        self.response_writer.as_mut().unwrap().flush().ok(); // TODO: unused result
++
++        let stream = CustomStream::new(self.extract_reader_impl(), self.extract_writer_impl());
++        if let Some(sender) = self.notify_when_responded.take() {
++            let stream = NotifyOnDrop {
++                sender,
++                inner: stream,
++            };
++            Box::new(stream) as Box<dyn ReadWrite + Send>
++        } else {
++            Box::new(stream) as Box<dyn ReadWrite + Send>
++        }
++    }
++
++    /// Allows to read the body of the request.
++    ///
++    /// # Example
++    ///
++    /// ```no_run
++    /// # extern crate rustc_serialize;
++    /// # extern crate tiny_http;
++    /// # use rustc_serialize::json::Json;
++    /// # use std::io::Read;
++    /// # fn get_content_type(_: &tiny_http::Request) -> &'static str { "" }
++    /// # fn main() {
++    /// # let server = tiny_http::Server::http("0.0.0.0:0").unwrap();
++    /// let mut request = server.recv().unwrap();
++    ///
++    /// if get_content_type(&request) == "application/json" {
++    ///     let mut content = String::new();
++    ///     request.as_reader().read_to_string(&mut content).unwrap();
++    ///     let json: Json = content.parse().unwrap();
++    /// }
++    /// # }
++    /// ```
++    ///
++    /// If the client sent a `Expect: 100-continue` header with the request, calling this
++    ///  function will send back a `100 Continue` response.
++    #[inline]
++    pub fn as_reader(&mut self) -> &mut dyn Read {
++        if self.must_send_continue {
++            let msg = Response::new_empty(StatusCode(100));
++            msg.raw_print(
++                self.response_writer.as_mut().unwrap().by_ref(),
++                self.http_version.clone(),
++                &self.headers,
++                true,
++                None,
++            )
++            .ok();
++            self.response_writer.as_mut().unwrap().flush().ok();
++            self.must_send_continue = false;
++        }
++
++        self.data_reader.as_mut().unwrap()
++    }
++
++    /// Turns the `Request` into a writer.
++    ///
++    /// The writer has a raw access to the stream to the user.
++    /// This function is useful for things like CGI.
++    ///
++    /// Note that the destruction of the `Writer` object may trigger
++    /// some events. For exemple if a client has sent multiple requests and the requests
++    /// have been processed in parallel, the destruction of a writer will trigger
++    /// the writing of the next response.
++    /// Therefore you should always destroy the `Writer` as soon as possible.
++    #[inline]
++    pub fn into_writer(mut self) -> Box<dyn Write + Send + 'static> {
++        let writer = self.extract_writer_impl();
++        if let Some(sender) = self.notify_when_responded.take() {
++            let writer = NotifyOnDrop {
++                sender,
++                inner: writer,
++            };
++            Box::new(writer) as Box<dyn Write + Send + 'static>
++        } else {
++            writer
++        }
++    }
++
++    /// Extract the response `Writer` object from the Request, dropping this `Writer` has the same side effects
++    /// as the object returned by `into_writer` above.
++    ///
++    /// This may only be called once on a single request.
++    fn extract_writer_impl(&mut self) -> Box<dyn Write + Send + 'static> {
++        use std::mem;
++
++        assert!(self.response_writer.is_some());
++
++        let mut writer = None;
++        mem::swap(&mut self.response_writer, &mut writer);
++        writer.unwrap()
++    }
++
++    /// Extract the body `Reader` object from the Request.
++    ///
++    /// This may only be called once on a single request.
++    fn extract_reader_impl(&mut self) -> Box<dyn Read + Send + 'static> {
++        use std::mem;
++
++        assert!(self.data_reader.is_some());
++
++        let mut reader = None;
++        mem::swap(&mut self.data_reader, &mut reader);
++        reader.unwrap()
++    }
++
++    /// Sends a response to this request.
++    #[inline]
++    pub fn respond<R>(mut self, response: Response<R>) -> Result<(), IoError>
++    where
++        R: Read,
++    {
++        let res = self.respond_impl(response);
++        if let Some(sender) = self.notify_when_responded.take() {
++            sender.send(()).unwrap();
++        }
++        res
++    }
++
++    fn respond_impl<R>(&mut self, response: Response<R>) -> Result<(), IoError>
++    where
++        R: Read,
++    {
++        let mut writer = self.extract_writer_impl();
++
++        let do_not_send_body = self.method == Method::Head;
++
++        Self::ignore_client_closing_errors(response.raw_print(
++            writer.by_ref(),
++            self.http_version.clone(),
++            &self.headers,
++            do_not_send_body,
++            None,
++        ))?;
++
++        Self::ignore_client_closing_errors(writer.flush())
++    }
++
++    fn ignore_client_closing_errors(result: io::Result<()>) -> io::Result<()> {
++        result.or_else(|err| match err.kind() {
++            ErrorKind::BrokenPipe => Ok(()),
++            ErrorKind::ConnectionAborted => Ok(()),
++            ErrorKind::ConnectionRefused => Ok(()),
++            ErrorKind::ConnectionReset => Ok(()),
++            _ => Err(err),
++        })
++    }
++
++    pub(crate) fn with_notify_sender(mut self, sender: Sender<()>) -> Self {
++        self.notify_when_responded = Some(sender);
++        self
++    }
++}
++
++impl fmt::Debug for Request {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
++        write!(
++            formatter,
++            "Request({} {} from {:?})",
++            self.method, self.path, self.remote_addr
++        )
++    }
++}
++
++impl Drop for Request {
++    fn drop(&mut self) {
++        if self.response_writer.is_some() {
++            let response = Response::empty(500);
++            let _ = self.respond_impl(response); // ignoring any potential error
++            if let Some(sender) = self.notify_when_responded.take() {
++                sender.send(()).unwrap();
++            }
++        }
++    }
++}
++
++/// Dummy trait that regroups the `Read` and `Write` traits.
++///
++/// Automatically implemented on all types that implement both `Read` and `Write`.
++pub trait ReadWrite: Read + Write {}
++impl<T> ReadWrite for T where T: Read + Write {}
++
++#[cfg(test)]
++mod tests {
++    use super::Request;
++
++    #[test]
++    fn must_be_send() {
++        #![allow(dead_code)]
++        fn f<T: Send>(_: &T) {}
++        fn bar(rq: &Request) {
++            f(rq);
++        }
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/response.rs b/src-tauri/vendor/tiny_http-0.12.0/src/response.rs
+new file mode 100644
+index 0000000..aaedf5c
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/response.rs
+@@ -0,0 +1,574 @@
++use crate::common::{HTTPVersion, Header, StatusCode};
++use httpdate::HttpDate;
++use std::cmp::Ordering;
++use std::sync::mpsc::Receiver;
++
++use std::io::Result as IoResult;
++use std::io::{self, Cursor, Read, Write};
++
++use std::fs::File;
++
++use std::str::FromStr;
++use std::time::SystemTime;
++
++/// Object representing an HTTP response whose purpose is to be given to a `Request`.
++///
++/// Some headers cannot be changed. Trying to define the value
++/// of one of these will have no effect:
++///
++///  - `Connection`
++///  - `Trailer`
++///  - `Transfer-Encoding`
++///  - `Upgrade`
++///
++/// Some headers have special behaviors:
++///
++///  - `Content-Encoding`: If you define this header, the library
++///     will assume that the data from the `Read` object has the specified encoding
++///     and will just pass-through.
++///
++///  - `Content-Length`: The length of the data should be set manually
++///     using the `Reponse` object's API. Attempting to set the value of this
++///     header will be equivalent to modifying the size of the data but the header
++///     itself may not be present in the final result.
++///
++///  - `Content-Type`: You may only set this header to one value at a time. If you
++///     try to set it more than once, the existing value will be overwritten. This
++///     behavior differs from the default for most headers, which is to allow them to
++///     be set multiple times in the same response.
++///
++pub struct Response<R> {
++    reader: R,
++    status_code: StatusCode,
++    headers: Vec<Header>,
++    data_length: Option<usize>,
++    chunked_threshold: Option<usize>,
++}
++
++/// A `Response` without a template parameter.
++pub type ResponseBox = Response<Box<dyn Read + Send>>;
++
++/// Transfer encoding to use when sending the message.
++/// Note that only *supported* encoding are listed here.
++#[derive(Copy, Clone)]
++enum TransferEncoding {
++    Identity,
++    Chunked,
++}
++
++impl FromStr for TransferEncoding {
++    type Err = ();
++
++    fn from_str(input: &str) -> Result<TransferEncoding, ()> {
++        if input.eq_ignore_ascii_case("identity") {
++            Ok(TransferEncoding::Identity)
++        } else if input.eq_ignore_ascii_case("chunked") {
++            Ok(TransferEncoding::Chunked)
++        } else {
++            Err(())
++        }
++    }
++}
++
++/// Builds a Date: header with the current date.
++fn build_date_header() -> Header {
++    let d = HttpDate::from(SystemTime::now());
++    Header::from_bytes(&b"Date"[..], &d.to_string().into_bytes()[..]).unwrap()
++}
++
++fn write_message_header<W>(
++    mut writer: W,
++    http_version: &HTTPVersion,
++    status_code: &StatusCode,
++    headers: &[Header],
++) -> IoResult<()>
++where
++    W: Write,
++{
++    // writing status line
++    write!(
++        &mut writer,
++        "HTTP/{}.{} {} {}\r\n",
++        http_version.0,
++        http_version.1,
++        status_code.0,
++        status_code.default_reason_phrase()
++    )?;
++
++    // writing headers
++    for header in headers.iter() {
++        writer.write_all(header.field.as_str().as_ref())?;
++        write!(&mut writer, ": ")?;
++        writer.write_all(header.value.as_str().as_ref())?;
++        write!(&mut writer, "\r\n")?;
++    }
++
++    // separator between header and data
++    write!(&mut writer, "\r\n")?;
++
++    Ok(())
++}
++
++fn choose_transfer_encoding(
++    status_code: StatusCode,
++    request_headers: &[Header],
++    http_version: &HTTPVersion,
++    entity_length: &Option<usize>,
++    has_additional_headers: bool,
++    chunked_threshold: usize,
++) -> TransferEncoding {
++    use crate::util;
++
++    // HTTP 1.0 doesn't support other encoding
++    if *http_version <= (1, 0) {
++        return TransferEncoding::Identity;
++    }
++
++    // Per section 3.3.1 of RFC7230:
++    // A server MUST NOT send a Transfer-Encoding header field in any response with a status code
++    // of 1xx (Informational) or 204 (No Content).
++    if status_code.0 < 200 || status_code.0 == 204 {
++        return TransferEncoding::Identity;
++    }
++
++    // parsing the request's TE header
++    let user_request = request_headers
++        .iter()
++        // finding TE
++        .find(|h| h.field.equiv("TE"))
++        // getting its value
++        .map(|h| h.value.clone())
++        // getting the corresponding TransferEncoding
++        .and_then(|value| {
++            // getting list of requested elements
++            let mut parse = util::parse_header_value(value.as_str()); // TODO: remove conversion
++
++            // sorting elements by most priority
++            parse.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
++
++            // trying to parse each requested encoding
++            for value in parse.iter() {
++                // q=0 are ignored
++                if value.1 <= 0.0 {
++                    continue;
++                }
++
++                if let Ok(te) = TransferEncoding::from_str(value.0) {
++                    return Some(te);
++                }
++            }
++
++            // encoding not found
++            None
++        });
++
++    if let Some(user_request) = user_request {
++        return user_request;
++    }
++
++    // if we have additional headers, using chunked
++    if has_additional_headers {
++        return TransferEncoding::Chunked;
++    }
++
++    // if we don't have a Content-Length, or if the Content-Length is too big, using chunks writer
++    if entity_length
++        .as_ref()
++        .map_or(true, |val| *val >= chunked_threshold)
++    {
++        return TransferEncoding::Chunked;
++    }
++
++    // Identity by default
++    TransferEncoding::Identity
++}
++
++impl<R> Response<R>
++where
++    R: Read,
++{
++    /// Creates a new Response object.
++    ///
++    /// The `additional_headers` argument is a receiver that
++    ///  may provide headers even after the response has been sent.
++    ///
++    /// All the other arguments are straight-forward.
++    pub fn new(
++        status_code: StatusCode,
++        headers: Vec<Header>,
++        data: R,
++        data_length: Option<usize>,
++        additional_headers: Option<Receiver<Header>>,
++    ) -> Response<R> {
++        let mut response = Response {
++            reader: data,
++            status_code,
++            headers: Vec::with_capacity(16),
++            data_length,
++            chunked_threshold: None,
++        };
++
++        for h in headers {
++            response.add_header(h)
++        }
++
++        // dummy implementation
++        if let Some(additional_headers) = additional_headers {
++            for h in additional_headers.iter() {
++                response.add_header(h)
++            }
++        }
++
++        response
++    }
++
++    /// Set a threshold for `Content-Length` where we chose chunked
++    /// transfer. Notice that chunked transfer might happen regardless of
++    /// this threshold, for instance when the request headers indicate
++    /// it is wanted or when there is no `Content-Length`.
++    pub fn with_chunked_threshold(mut self, length: usize) -> Response<R> {
++        self.chunked_threshold = Some(length);
++        self
++    }
++
++    /// Convert the response into the underlying `Read` type.
++    ///
++    /// This is mainly useful for testing as it must consume the `Response`.
++    pub fn into_reader(self) -> R {
++        self.reader
++    }
++
++    /// The current `Content-Length` threshold for switching over to
++    /// chunked transfer. The default is 32768 bytes. Notice that
++    /// chunked transfer is mutually exclusive with sending a
++    /// `Content-Length` header as per the HTTP spec.
++    pub fn chunked_threshold(&self) -> usize {
++        self.chunked_threshold.unwrap_or(32768)
++    }
++
++    /// Adds a header to the list.
++    /// Does all the checks.
++    pub fn add_header<H>(&mut self, header: H)
++    where
++        H: Into<Header>,
++    {
++        let header = header.into();
++
++        // ignoring forbidden headers
++        if header.field.equiv("Connection")
++            || header.field.equiv("Trailer")
++            || header.field.equiv("Transfer-Encoding")
++            || header.field.equiv("Upgrade")
++        {
++            return;
++        }
++
++        // if the header is Content-Length, setting the data length
++        if header.field.equiv("Content-Length") {
++            if let Ok(val) = usize::from_str(header.value.as_str()) {
++                self.data_length = Some(val)
++            }
++
++            return;
++        // if the header is Content-Type and it's already set, overwrite it
++        } else if header.field.equiv("Content-Type") {
++            if let Some(content_type_header) = self
++                .headers
++                .iter_mut()
++                .find(|h| h.field.equiv("Content-Type"))
++            {
++                content_type_header.value = header.value;
++                return;
++            }
++        }
++
++        self.headers.push(header);
++    }
++
++    /// Returns the same request, but with an additional header.
++    ///
++    /// Some headers cannot be modified and some other have a
++    ///  special behavior. See the documentation above.
++    #[inline]
++    pub fn with_header<H>(mut self, header: H) -> Response<R>
++    where
++        H: Into<Header>,
++    {
++        self.add_header(header.into());
++        self
++    }
++
++    /// Returns the same request, but with a different status code.
++    #[inline]
++    pub fn with_status_code<S>(mut self, code: S) -> Response<R>
++    where
++        S: Into<StatusCode>,
++    {
++        self.status_code = code.into();
++        self
++    }
++
++    /// Returns the same request, but with different data.
++    pub fn with_data<S>(self, reader: S, data_length: Option<usize>) -> Response<S>
++    where
++        S: Read,
++    {
++        Response {
++            reader,
++            headers: self.headers,
++            status_code: self.status_code,
++            data_length,
++            chunked_threshold: self.chunked_threshold,
++        }
++    }
++
++    /// Prints the HTTP response to a writer.
++    ///
++    /// This function is the one used to send the response to the client's socket.
++    /// Therefore you shouldn't expect anything pretty-printed or even readable.
++    ///
++    /// The HTTP version and headers passed as arguments are used to
++    ///  decide which features (most notably, encoding) to use.
++    ///
++    /// Note: does not flush the writer.
++    pub fn raw_print<W: Write>(
++        mut self,
++        mut writer: W,
++        http_version: HTTPVersion,
++        request_headers: &[Header],
++        do_not_send_body: bool,
++        upgrade: Option<&str>,
++    ) -> IoResult<()> {
++        let mut transfer_encoding = Some(choose_transfer_encoding(
++            self.status_code,
++            request_headers,
++            &http_version,
++            &self.data_length,
++            false, /* TODO */
++            self.chunked_threshold(),
++        ));
++
++        // add `Date` if not in the headers
++        if !self.headers.iter().any(|h| h.field.equiv("Date")) {
++            self.headers.insert(0, build_date_header());
++        }
++
++        // add `Server` if not in the headers
++        if !self.headers.iter().any(|h| h.field.equiv("Server")) {
++            self.headers.insert(
++                0,
++                Header::from_bytes(&b"Server"[..], &b"tiny-http (Rust)"[..]).unwrap(),
++            );
++        }
++
++        // handling upgrade
++        if let Some(upgrade) = upgrade {
++            self.headers.insert(
++                0,
++                Header::from_bytes(&b"Upgrade"[..], upgrade.as_bytes()).unwrap(),
++            );
++            self.headers.insert(
++                0,
++                Header::from_bytes(&b"Connection"[..], &b"upgrade"[..]).unwrap(),
++            );
++            transfer_encoding = None;
++        }
++
++        // if the transfer encoding is identity, the content length must be known ; therefore if
++        // we don't know it, we buffer the entire response first here
++        // while this is an expensive operation, it is only ever needed for clients using HTTP 1.0
++        let (mut reader, data_length): (Box<dyn Read>, _) =
++            match (self.data_length, transfer_encoding) {
++                (Some(l), _) => (Box::new(self.reader), Some(l)),
++                (None, Some(TransferEncoding::Identity)) => {
++                    let mut buf = Vec::new();
++                    self.reader.read_to_end(&mut buf)?;
++                    let l = buf.len();
++                    (Box::new(Cursor::new(buf)), Some(l))
++                }
++                _ => (Box::new(self.reader), None),
++            };
++
++        // checking whether to ignore the body of the response
++        let do_not_send_body = do_not_send_body
++            || match self.status_code.0 {
++                // status code 1xx, 204 and 304 MUST not include a body
++                100..=199 | 204 | 304 => true,
++                _ => false,
++            };
++
++        // preparing headers for transfer
++        match transfer_encoding {
++            Some(TransferEncoding::Chunked) => self
++                .headers
++                .push(Header::from_bytes(&b"Transfer-Encoding"[..], &b"chunked"[..]).unwrap()),
++
++            Some(TransferEncoding::Identity) => {
++                assert!(data_length.is_some());
++                let data_length = data_length.unwrap();
++
++                self.headers.push(
++                    Header::from_bytes(
++                        &b"Content-Length"[..],
++                        format!("{}", data_length).as_bytes(),
++                    )
++                    .unwrap(),
++                )
++            }
++
++            _ => (),
++        };
++
++        // sending headers
++        write_message_header(
++            writer.by_ref(),
++            &http_version,
++            &self.status_code,
++            &self.headers,
++        )?;
++
++        // sending the body
++        if !do_not_send_body {
++            match transfer_encoding {
++                Some(TransferEncoding::Chunked) => {
++                    use chunked_transfer::Encoder;
++
++                    let mut writer = Encoder::new(writer);
++                    io::copy(&mut reader, &mut writer)?;
++                }
++
++                Some(TransferEncoding::Identity) => {
++                    assert!(data_length.is_some());
++                    let data_length = data_length.unwrap();
++
++                    if data_length >= 1 {
++                        io::copy(&mut reader, &mut writer)?;
++                    }
++                }
++
++                _ => (),
++            }
++        }
++
++        Ok(())
++    }
++
++    /// Retrieves the current value of the `Response` status code
++    pub fn status_code(&self) -> StatusCode {
++        self.status_code
++    }
++
++    /// Retrieves the current value of the `Response` data length
++    pub fn data_length(&self) -> Option<usize> {
++        self.data_length
++    }
++
++    /// Retrieves the current list of `Response` headers
++    pub fn headers(&self) -> &[Header] {
++        &self.headers
++    }
++}
++
++impl<R> Response<R>
++where
++    R: Read + Send + 'static,
++{
++    /// Turns this response into a `Response<Box<Read + Send>>`.
++    pub fn boxed(self) -> ResponseBox {
++        Response {
++            reader: Box::new(self.reader) as Box<dyn Read + Send>,
++            status_code: self.status_code,
++            headers: self.headers,
++            data_length: self.data_length,
++            chunked_threshold: self.chunked_threshold,
++        }
++    }
++}
++
++impl Response<File> {
++    /// Builds a new `Response` from a `File`.
++    ///
++    /// The `Content-Type` will **not** be automatically detected,
++    ///  you must set it yourself.
++    pub fn from_file(file: File) -> Response<File> {
++        let file_size = file.metadata().ok().map(|v| v.len() as usize);
++
++        Response::new(
++            StatusCode(200),
++            Vec::with_capacity(0),
++            file,
++            file_size,
++            None,
++        )
++    }
++}
++
++impl Response<Cursor<Vec<u8>>> {
++    pub fn from_data<D>(data: D) -> Response<Cursor<Vec<u8>>>
++    where
++        D: Into<Vec<u8>>,
++    {
++        let data = data.into();
++        let data_len = data.len();
++
++        Response::new(
++            StatusCode(200),
++            Vec::with_capacity(0),
++            Cursor::new(data),
++            Some(data_len),
++            None,
++        )
++    }
++
++    pub fn from_string<S>(data: S) -> Response<Cursor<Vec<u8>>>
++    where
++        S: Into<String>,
++    {
++        let data = data.into();
++        let data_len = data.len();
++
++        Response::new(
++            StatusCode(200),
++            vec![
++                Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=UTF-8"[..])
++                    .unwrap(),
++            ],
++            Cursor::new(data.into_bytes()),
++            Some(data_len),
++            None,
++        )
++    }
++}
++
++impl Response<io::Empty> {
++    /// Builds an empty `Response` with the given status code.
++    pub fn empty<S>(status_code: S) -> Response<io::Empty>
++    where
++        S: Into<StatusCode>,
++    {
++        Response::new(
++            status_code.into(),
++            Vec::with_capacity(0),
++            io::empty(),
++            Some(0),
++            None,
++        )
++    }
++
++    /// DEPRECATED. Use `empty` instead.
++    pub fn new_empty(status_code: StatusCode) -> Response<io::Empty> {
++        Response::empty(status_code)
++    }
++}
++
++impl Clone for Response<io::Empty> {
++    fn clone(&self) -> Response<io::Empty> {
++        Response {
++            reader: io::empty(),
++            status_code: self.status_code,
++            headers: self.headers.clone(),
++            data_length: self.data_length,
++            chunked_threshold: self.chunked_threshold,
++        }
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/ssl.rs b/src-tauri/vendor/tiny_http-0.12.0/src/ssl.rs
+new file mode 100644
+index 0000000..d4a8f1b
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/ssl.rs
+@@ -0,0 +1,20 @@
++//! Modules providing SSL/TLS implementations. For backwards compatibility, OpenSSL is the default
++//! implementation, but Rustls is highly recommended as a pure Rust alternative.
++//!
++//! In order to simplify the swappable implementations these SSL/TLS modules adhere to an implicit
++//! trait contract and specific implementations are re-exported as [`SslContextImpl`] and [`SslStream`].
++//! The concrete type of these aliases will depend on which module you enable in `Cargo.toml`.
++
++#[cfg(feature = "ssl-openssl")]
++pub(crate) mod openssl;
++#[cfg(feature = "ssl-openssl")]
++pub(crate) use self::openssl::OpenSslContext as SslContextImpl;
++#[cfg(feature = "ssl-openssl")]
++pub(crate) use self::openssl::SplitOpenSslStream as SslStream;
++
++#[cfg(feature = "ssl-rustls")]
++pub(crate) mod rustls;
++#[cfg(feature = "ssl-rustls")]
++pub(crate) use self::rustls::RustlsContext as SslContextImpl;
++#[cfg(feature = "ssl-rustls")]
++pub(crate) use self::rustls::RustlsStream as SslStream;
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/ssl/openssl.rs b/src-tauri/vendor/tiny_http-0.12.0/src/ssl/openssl.rs
+new file mode 100644
+index 0000000..55d4650
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/ssl/openssl.rs
+@@ -0,0 +1,110 @@
++use crate::connection::Connection;
++use crate::util::refined_tcp_stream::Stream as RefinedStream;
++use std::error::Error;
++use std::io::{Read, Write};
++use std::net::{Shutdown, SocketAddr};
++use std::sync::{Arc, Mutex};
++use zeroize::Zeroizing;
++
++pub(crate) struct OpenSslStream {
++    inner: openssl::ssl::SslStream<Connection>,
++}
++
++/// An OpenSSL stream which has been split into two mutually exclusive streams (e.g. for read / write)
++pub(crate) struct SplitOpenSslStream(Arc<Mutex<OpenSslStream>>);
++
++// These struct methods form the implict contract for swappable TLS implementations
++impl SplitOpenSslStream {
++    pub(crate) fn peer_addr(&mut self) -> std::io::Result<Option<SocketAddr>> {
++        self.0.lock().unwrap().inner.get_mut().peer_addr()
++    }
++
++    pub(crate) fn shutdown(&mut self, how: Shutdown) -> std::io::Result<()> {
++        self.0.lock().unwrap().inner.get_mut().shutdown(how)
++    }
++}
++
++impl Clone for SplitOpenSslStream {
++    fn clone(&self) -> Self {
++        Self(self.0.clone())
++    }
++}
++
++impl Read for SplitOpenSslStream {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        self.0.lock().unwrap().read(buf)
++    }
++}
++
++impl Write for SplitOpenSslStream {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        self.0.lock().unwrap().write(buf)
++    }
++
++    fn flush(&mut self) -> std::io::Result<()> {
++        self.0.lock().unwrap().flush()
++    }
++}
++
++impl Read for OpenSslStream {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        self.inner.read(buf)
++    }
++}
++
++impl Write for OpenSslStream {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        self.inner.write(buf)
++    }
++
++    fn flush(&mut self) -> std::io::Result<()> {
++        self.inner.flush()
++    }
++}
++
++pub(crate) struct OpenSslContext(openssl::ssl::SslContext);
++
++impl OpenSslContext {
++    pub fn from_pem(
++        certificates: Vec<u8>,
++        private_key: Zeroizing<Vec<u8>>,
++    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
++        use openssl::pkey::PKey;
++        use openssl::ssl::{self, SslVerifyMode};
++        use openssl::x509::X509;
++
++        let mut ctx = openssl::ssl::SslContext::builder(ssl::SslMethod::tls())?;
++        ctx.set_cipher_list("DEFAULT")?;
++        let certificate_chain = X509::stack_from_pem(&certificates)?;
++        if certificate_chain.is_empty() {
++            return Err("Couldn't extract certificate chain from config.".into());
++        }
++        // The leaf certificate must always be first in the PEM file
++        ctx.set_certificate(&certificate_chain[0])?;
++        for chain_cert in certificate_chain.into_iter().skip(1) {
++            ctx.add_extra_chain_cert(chain_cert)?;
++        }
++        let key = PKey::private_key_from_pem(&private_key)?;
++        ctx.set_private_key(&key)?;
++        ctx.set_verify(SslVerifyMode::NONE);
++        ctx.check_private_key()?;
++
++        Ok(Self(ctx.build()))
++    }
++
++    pub fn accept(
++        &self,
++        stream: Connection,
++    ) -> Result<OpenSslStream, Box<dyn Error + Send + Sync + 'static>> {
++        use openssl::ssl::Ssl;
++        let session = Ssl::new(&self.0).expect("Failed to create new OpenSSL session");
++        let stream = session.accept(stream)?;
++        Ok(OpenSslStream { inner: stream })
++    }
++}
++
++impl From<OpenSslStream> for RefinedStream {
++    fn from(stream: OpenSslStream) -> Self {
++        RefinedStream::Https(SplitOpenSslStream(Arc::new(Mutex::new(stream))))
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/ssl/rustls.rs b/src-tauri/vendor/tiny_http-0.12.0/src/ssl/rustls.rs
+new file mode 100644
+index 0000000..ccc6fdf
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/ssl/rustls.rs
+@@ -0,0 +1,120 @@
++use crate::connection::Connection;
++use crate::util::refined_tcp_stream::Stream as RefinedStream;
++use std::error::Error;
++use std::io::{Read, Write};
++use std::net::{Shutdown, SocketAddr};
++use std::sync::{Arc, Mutex};
++use zeroize::Zeroizing;
++
++/// A wrapper around an owned Rustls connection and corresponding stream.
++///
++/// Uses an internal Mutex to permit disparate reader & writer threads to access the stream independently.
++pub(crate) struct RustlsStream(
++    Arc<Mutex<rustls::StreamOwned<rustls::ServerConnection, Connection>>>,
++);
++
++impl RustlsStream {
++    pub(crate) fn peer_addr(&mut self) -> std::io::Result<Option<SocketAddr>> {
++        self.0
++            .lock()
++            .expect("Failed to lock SSL stream mutex")
++            .sock
++            .peer_addr()
++    }
++
++    pub(crate) fn shutdown(&mut self, how: Shutdown) -> std::io::Result<()> {
++        self.0
++            .lock()
++            .expect("Failed to lock SSL stream mutex")
++            .sock
++            .shutdown(how)
++    }
++}
++
++impl Clone for RustlsStream {
++    fn clone(&self) -> Self {
++        Self(self.0.clone())
++    }
++}
++
++impl Read for RustlsStream {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        self.0
++            .lock()
++            .expect("Failed to lock SSL stream mutex")
++            .read(buf)
++    }
++}
++
++impl Write for RustlsStream {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        self.0
++            .lock()
++            .expect("Failed to lock SSL stream mutex")
++            .write(buf)
++    }
++
++    fn flush(&mut self) -> std::io::Result<()> {
++        self.0
++            .lock()
++            .expect("Failed to lock SSL stream mutex")
++            .flush()
++    }
++}
++
++pub(crate) struct RustlsContext(Arc<rustls::ServerConfig>);
++
++impl RustlsContext {
++    pub(crate) fn from_pem(
++        certificates: Vec<u8>,
++        private_key: Zeroizing<Vec<u8>>,
++    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
++        let certificate_chain: Vec<rustls::Certificate> =
++            rustls_pemfile::certs(&mut certificates.as_slice())?
++                .into_iter()
++                .map(|bytes| rustls::Certificate(bytes))
++                .collect();
++
++        if certificate_chain.is_empty() {
++            return Err("Couldn't extract certificate chain from config.".into());
++        }
++
++        let private_key = rustls::PrivateKey({
++            let pkcs8_keys = rustls_pemfile::pkcs8_private_keys(
++                &mut private_key.clone().as_slice(),
++            )
++            .expect("file contains invalid pkcs8 private key (encrypted keys are not supported)");
++
++            if let Some(pkcs8_key) = pkcs8_keys.first() {
++                pkcs8_key.clone()
++            } else {
++                let rsa_keys = rustls_pemfile::rsa_private_keys(&mut private_key.as_slice())
++                    .expect("file contains invalid rsa private key");
++                rsa_keys[0].clone()
++            }
++        });
++
++        let tls_conf = rustls::ServerConfig::builder()
++            .with_safe_defaults()
++            .with_no_client_auth()
++            .with_single_cert(certificate_chain, private_key)?;
++
++        Ok(Self(Arc::new(tls_conf)))
++    }
++
++    pub(crate) fn accept(
++        &self,
++        stream: Connection,
++    ) -> Result<RustlsStream, Box<dyn Error + Send + Sync + 'static>> {
++        let connection = rustls::ServerConnection::new(self.0.clone())?;
++        Ok(RustlsStream(Arc::new(Mutex::new(
++            rustls::StreamOwned::new(connection, stream),
++        ))))
++    }
++}
++
++impl From<RustlsStream> for RefinedStream {
++    fn from(stream: RustlsStream) -> Self {
++        Self::Https(stream)
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/test.rs b/src-tauri/vendor/tiny_http-0.12.0/src/test.rs
+new file mode 100644
+index 0000000..996f025
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/test.rs
+@@ -0,0 +1,127 @@
++use crate::{request::new_request, HTTPVersion, Header, HeaderField, Method, Request};
++use ascii::AsciiString;
++use std::net::SocketAddr;
++use std::str::FromStr;
++
++/// A simpler version of [`Request`] that is useful for testing. No data actually goes anywhere.
++///
++/// By default, `TestRequest` pretends to be an insecure GET request for the server root (`/`)
++/// with no headers. To create a `TestRequest` with different parameters, use the builder pattern:
++///
++/// ```
++/// # use tiny_http::{Method, TestRequest};
++/// let request = TestRequest::new()
++///     .with_method(Method::Post)
++///     .with_path("/api/widgets")
++///     .with_body("42");
++/// ```
++///
++/// Then, convert the `TestRequest` into a real `Request` and pass it to the server under test:
++///
++/// ```
++/// # use tiny_http::{Method, Request, Response, Server, StatusCode, TestRequest};
++/// # use std::io::Cursor;
++/// # let request = TestRequest::new()
++/// #     .with_method(Method::Post)
++/// #     .with_path("/api/widgets")
++/// #     .with_body("42");
++/// # struct TestServer {
++/// #     listener: Server,
++/// # }
++/// # let server = TestServer {
++/// #     listener: Server::http("0.0.0.0:0").unwrap(),
++/// # };
++/// # impl TestServer {
++/// #     fn handle_request(&self, request: Request) -> Response<Cursor<Vec<u8>>> {
++/// #         Response::from_string("test")
++/// #     }
++/// # }
++/// let response = server.handle_request(request.into());
++/// assert_eq!(response.status_code(), StatusCode(200));
++/// ```
++pub struct TestRequest {
++    body: &'static str,
++    remote_addr: SocketAddr,
++    // true if HTTPS, false if HTTP
++    secure: bool,
++    method: Method,
++    path: String,
++    http_version: HTTPVersion,
++    headers: Vec<Header>,
++}
++
++impl From<TestRequest> for Request {
++    fn from(mut mock: TestRequest) -> Request {
++        // if the user didn't set the Content-Length header, then set it for them
++        // otherwise, leave it alone (it may be under test)
++        if !mock
++            .headers
++            .iter_mut()
++            .any(|h| h.field.equiv("Content-Length"))
++        {
++            mock.headers.push(Header {
++                field: HeaderField::from_str("Content-Length").unwrap(),
++                value: AsciiString::from_ascii(mock.body.len().to_string()).unwrap(),
++            });
++        }
++        new_request(
++            mock.secure,
++            mock.method,
++            mock.path,
++            mock.http_version,
++            mock.headers,
++            Some(mock.remote_addr),
++            mock.body.as_bytes(),
++            std::io::sink(),
++        )
++        .unwrap()
++    }
++}
++
++impl Default for TestRequest {
++    fn default() -> Self {
++        TestRequest {
++            body: "",
++            remote_addr: "127.0.0.1:23456".parse().unwrap(),
++            secure: false,
++            method: Method::Get,
++            path: "/".to_string(),
++            http_version: HTTPVersion::from((1, 1)),
++            headers: Vec::new(),
++        }
++    }
++}
++
++impl TestRequest {
++    pub fn new() -> Self {
++        TestRequest::default()
++    }
++    pub fn with_body(mut self, body: &'static str) -> Self {
++        self.body = body;
++        self
++    }
++    pub fn with_remote_addr(mut self, remote_addr: SocketAddr) -> Self {
++        self.remote_addr = remote_addr;
++        self
++    }
++    pub fn with_https(mut self) -> Self {
++        self.secure = true;
++        self
++    }
++    pub fn with_method(mut self, method: Method) -> Self {
++        self.method = method;
++        self
++    }
++    pub fn with_path(mut self, path: &str) -> Self {
++        self.path = path.to_string();
++        self
++    }
++    pub fn with_http_version(mut self, version: HTTPVersion) -> Self {
++        self.http_version = version;
++        self
++    }
++    pub fn with_header(mut self, header: Header) -> Self {
++        self.headers.push(header);
++        self
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/util/custom_stream.rs b/src-tauri/vendor/tiny_http-0.12.0/src/util/custom_stream.rs
+new file mode 100644
+index 0000000..ac00b9e
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/util/custom_stream.rs
+@@ -0,0 +1,39 @@
++use std::io::Result as IoResult;
++use std::io::{Read, Write};
++
++pub struct CustomStream<R, W> {
++    reader: R,
++    writer: W,
++}
++
++impl<R, W> CustomStream<R, W>
++where
++    R: Read,
++    W: Write,
++{
++    pub fn new(reader: R, writer: W) -> CustomStream<R, W> {
++        CustomStream { reader, writer }
++    }
++}
++
++impl<R, W> Read for CustomStream<R, W>
++where
++    R: Read,
++{
++    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
++        self.reader.read(buf)
++    }
++}
++
++impl<R, W> Write for CustomStream<R, W>
++where
++    W: Write,
++{
++    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
++        self.writer.write(buf)
++    }
++
++    fn flush(&mut self) -> IoResult<()> {
++        self.writer.flush()
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/util/equal_reader.rs b/src-tauri/vendor/tiny_http-0.12.0/src/util/equal_reader.rs
+new file mode 100644
+index 0000000..cbc35aa
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/util/equal_reader.rs
+@@ -0,0 +1,148 @@
++use std::io::Read;
++use std::io::Result as IoResult;
++use std::sync::mpsc::channel;
++use std::sync::mpsc::{Receiver, Sender};
++
++/// A `Reader` that reads exactly the number of bytes from a sub-reader.
++///
++/// If the limit is reached, it returns EOF. If the limit is not reached
++/// when the destructor is called, the remaining bytes will be read and
++/// thrown away.
++pub struct EqualReader<R>
++where
++    R: Read,
++{
++    reader: R,
++    size: usize,
++    last_read_signal: Sender<IoResult<()>>,
++}
++
++impl<R> EqualReader<R>
++where
++    R: Read,
++{
++    pub fn new(reader: R, size: usize) -> (EqualReader<R>, Receiver<IoResult<()>>) {
++        let (tx, rx) = channel();
++
++        let r = EqualReader {
++            reader,
++            size,
++            last_read_signal: tx,
++        };
++
++        (r, rx)
++    }
++}
++
++impl<R> Read for EqualReader<R>
++where
++    R: Read,
++{
++    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
++        if self.size == 0 {
++            return Ok(0);
++        }
++
++        let buf = if buf.len() < self.size {
++            buf
++        } else {
++            &mut buf[..self.size]
++        };
++
++        match self.reader.read(buf) {
++            Ok(len) => {
++                self.size -= len;
++                Ok(len)
++            }
++            err @ Err(_) => err,
++        }
++    }
++}
++
++impl<R> Drop for EqualReader<R>
++where
++    R: Read,
++{
++    fn drop(&mut self) {
++        // codex-switcher patch: the original allocated `vec![0; remaining]` where
++        // `remaining` is the client-declared Content-Length, so one request with a
++        // huge header aborted the process. Drain through a fixed buffer instead and
++        // give up after a budget (the connection then desyncs and is dropped by the
++        // parser, which is preferable to unbounded work).
++        const DRAIN_BUF: usize = 8 * 1024;
++        const DRAIN_BUDGET: usize = 16 * 1024 * 1024;
++
++        // A declared body larger than the budget is not drained at all: reading it
++        // would block the single handler thread on a client that never sends it.
++        let mut remaining_to_read = if self.size > DRAIN_BUDGET {
++            0
++        } else {
++            self.size
++        };
++        let mut drained = 0usize;
++        let mut buf = [0u8; DRAIN_BUF];
++
++        while remaining_to_read > 0 && drained < DRAIN_BUDGET {
++            let want = remaining_to_read.min(DRAIN_BUF);
++
++            match self.reader.read(&mut buf[..want]) {
++                Err(e) => {
++                    self.last_read_signal.send(Err(e)).ok();
++                    break;
++                }
++                Ok(0) => {
++                    self.last_read_signal.send(Ok(())).ok();
++                    break;
++                }
++                Ok(other) => {
++                    remaining_to_read -= other;
++                    drained += other;
++                }
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::EqualReader;
++    use std::io::Read;
++
++    #[test]
++    fn test_limit() {
++        use std::io::Cursor;
++
++        let mut org_reader = Cursor::new("hello world".to_string().into_bytes());
++
++        {
++            let (mut equal_reader, _) = EqualReader::new(org_reader.by_ref(), 5);
++
++            let mut string = String::new();
++            equal_reader.read_to_string(&mut string).unwrap();
++            assert_eq!(string, "hello");
++        }
++
++        let mut string = String::new();
++        org_reader.read_to_string(&mut string).unwrap();
++        assert_eq!(string, " world");
++    }
++
++    #[test]
++    fn test_not_enough() {
++        use std::io::Cursor;
++
++        let mut org_reader = Cursor::new("hello world".to_string().into_bytes());
++
++        {
++            let (mut equal_reader, _) = EqualReader::new(org_reader.by_ref(), 5);
++
++            let mut vec = [0];
++            equal_reader.read_exact(&mut vec).unwrap();
++            assert_eq!(vec[0], b'h');
++        }
++
++        let mut string = String::new();
++        org_reader.read_to_string(&mut string).unwrap();
++        assert_eq!(string, " world");
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/util/fused_reader.rs b/src-tauri/vendor/tiny_http-0.12.0/src/util/fused_reader.rs
+new file mode 100644
+index 0000000..6300387
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/util/fused_reader.rs
+@@ -0,0 +1,48 @@
++use std::io::{IoSliceMut, Read, Result as IoResult};
++
++/// Wraps another reader and provides "fused" behavior.
++/// When the underlying reader reaches EOF, it is dropped
++/// and the fused reader becomes an empty stub.
++#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub struct FusedReader<R: Read> {
++    inner: Option<R>,
++}
++
++impl<R: Read> FusedReader<R> {
++    pub fn new(inner: R) -> Self {
++        Self { inner: Some(inner) }
++    }
++
++    #[allow(dead_code)]
++    pub fn into_inner(self) -> Option<R> {
++        self.inner
++    }
++}
++
++impl<R: Read> Read for FusedReader<R> {
++    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
++        match &mut self.inner {
++            Some(r) => {
++                let l = r.read(buf)?;
++                if l == 0 {
++                    self.inner = None;
++                }
++                Ok(l)
++            }
++            None => Ok(0),
++        }
++    }
++
++    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> IoResult<usize> {
++        match &mut self.inner {
++            Some(r) => {
++                let l = r.read_vectored(bufs)?;
++                if l == 0 {
++                    self.inner = None;
++                }
++                Ok(l)
++            }
++            None => Ok(0),
++        }
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/util/messages_queue.rs b/src-tauri/vendor/tiny_http-0.12.0/src/util/messages_queue.rs
+new file mode 100644
+index 0000000..d94e7db
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/util/messages_queue.rs
+@@ -0,0 +1,96 @@
++use std::collections::VecDeque;
++use std::sync::{Arc, Condvar, Mutex};
++use std::time::{Duration, Instant};
++
++enum Control<T> {
++    Elem(T),
++    Unblock,
++}
++
++pub struct MessagesQueue<T>
++where
++    T: Send,
++{
++    queue: Mutex<VecDeque<Control<T>>>,
++    condvar: Condvar,
++}
++
++impl<T> MessagesQueue<T>
++where
++    T: Send,
++{
++    pub fn with_capacity(capacity: usize) -> Arc<MessagesQueue<T>> {
++        Arc::new(MessagesQueue {
++            queue: Mutex::new(VecDeque::with_capacity(capacity)),
++            condvar: Condvar::new(),
++        })
++    }
++
++    /// Pushes an element to the queue.
++    pub fn push(&self, value: T) {
++        let mut queue = self.queue.lock().unwrap();
++        queue.push_back(Control::Elem(value));
++        self.condvar.notify_one();
++    }
++
++    /// Unblock one thread stuck in pop loop.
++    pub fn unblock(&self) {
++        let mut queue = self.queue.lock().unwrap();
++        queue.push_back(Control::Unblock);
++        self.condvar.notify_one();
++    }
++
++    /// Pops an element. Blocks until one is available.
++    /// Returns None in case unblock() was issued.
++    pub fn pop(&self) -> Option<T> {
++        let mut queue = self.queue.lock().unwrap();
++
++        loop {
++            match queue.pop_front() {
++                Some(Control::Elem(value)) => return Some(value),
++                Some(Control::Unblock) => return None,
++                None => (),
++            }
++
++            queue = self.condvar.wait(queue).unwrap();
++        }
++    }
++
++    /// Tries to pop an element without blocking.
++    pub fn try_pop(&self) -> Option<T> {
++        let mut queue = self.queue.lock().unwrap();
++        match queue.pop_front() {
++            Some(Control::Elem(value)) => Some(value),
++            Some(Control::Unblock) | None => None,
++        }
++    }
++
++    /// Tries to pop an element without blocking
++    /// more than the specified timeout duration
++    /// or unblock() was issued
++    pub fn pop_timeout(&self, timeout: Duration) -> Option<T> {
++        let mut queue = self.queue.lock().unwrap();
++        let mut duration = timeout;
++        loop {
++            match queue.pop_front() {
++                Some(Control::Elem(value)) => return Some(value),
++                Some(Control::Unblock) => return None,
++                None => (),
++            }
++            let now = Instant::now();
++            let (_queue, result) = self.condvar.wait_timeout(queue, timeout).unwrap();
++            queue = _queue;
++            let sleep_time = now.elapsed();
++            duration = if duration > sleep_time {
++                duration - sleep_time
++            } else {
++                Duration::from_millis(0)
++            };
++            if result.timed_out()
++                || (duration.as_secs() == 0 && duration.subsec_nanos() < 1_000_000)
++            {
++                return None;
++            }
++        }
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/util/mod.rs b/src-tauri/vendor/tiny_http-0.12.0/src/util/mod.rs
+new file mode 100644
+index 0000000..4fb2aca
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/util/mod.rs
+@@ -0,0 +1,64 @@
++pub use self::custom_stream::CustomStream;
++pub use self::equal_reader::EqualReader;
++pub use self::fused_reader::FusedReader;
++pub use self::messages_queue::MessagesQueue;
++pub use self::refined_tcp_stream::RefinedTcpStream;
++pub use self::sequential::{SequentialReader, SequentialReaderBuilder};
++pub use self::sequential::{SequentialWriter, SequentialWriterBuilder};
++pub use self::task_pool::TaskPool;
++
++use std::str::FromStr;
++
++mod custom_stream;
++mod equal_reader;
++mod fused_reader;
++mod messages_queue;
++pub(crate) mod refined_tcp_stream;
++mod sequential;
++mod task_pool;
++
++/// Parses a the value of a header.
++/// Suitable for `Accept-*`, `TE`, etc.
++///
++/// For example with `text/plain, image/png; q=1.5` this function would
++/// return `[ ("text/plain", 1.0), ("image/png", 1.5) ]`
++pub fn parse_header_value(input: &str) -> Vec<(&str, f32)> {
++    input
++        .split(',')
++        .filter_map(|elem| {
++            let mut params = elem.split(';');
++
++            let t = params.next()?;
++
++            let mut value = 1.0_f32;
++
++            for p in params {
++                if p.trim_start().starts_with("q=") {
++                    if let Ok(val) = f32::from_str(p.trim_start()[2..].trim()) {
++                        value = val;
++                        break;
++                    }
++                }
++            }
++
++            Some((t.trim(), value))
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod test {
++    #[test]
++    #[allow(clippy::float_cmp)]
++    fn test_parse_header() {
++        let result = super::parse_header_value("text/html, text/plain; q=1.5 , image/png ; q=2.0");
++
++        assert_eq!(result.len(), 3);
++        assert_eq!(result[0].0, "text/html");
++        assert_eq!(result[0].1, 1.0);
++        assert_eq!(result[1].0, "text/plain");
++        assert_eq!(result[1].1, 1.5);
++        assert_eq!(result[2].0, "image/png");
++        assert_eq!(result[2].1, 2.0);
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/util/refined_tcp_stream.rs b/src-tauri/vendor/tiny_http-0.12.0/src/util/refined_tcp_stream.rs
+new file mode 100644
+index 0000000..875fbe2
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/util/refined_tcp_stream.rs
+@@ -0,0 +1,152 @@
++use std::io::Result as IoResult;
++use std::io::{Read, Write};
++use std::net::{Shutdown, SocketAddr};
++
++use crate::connection::Connection;
++#[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++use crate::ssl::SslStream;
++
++pub(crate) enum Stream {
++    Http(Connection),
++    #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++    Https(SslStream),
++}
++
++impl Clone for Stream {
++    fn clone(&self) -> Self {
++        match self {
++            Stream::Http(tcp_stream) => Stream::Http(tcp_stream.try_clone().unwrap()),
++            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++            Stream::Https(ssl_stream) => Stream::Https(ssl_stream.clone()),
++        }
++    }
++}
++
++impl From<Connection> for Stream {
++    fn from(tcp_stream: Connection) -> Self {
++        Stream::Http(tcp_stream)
++    }
++}
++
++impl Stream {
++    fn secure(&self) -> bool {
++        match self {
++            Stream::Http(_) => false,
++            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++            Stream::Https(_) => true,
++        }
++    }
++
++    fn peer_addr(&mut self) -> IoResult<Option<SocketAddr>> {
++        match self {
++            Stream::Http(tcp_stream) => tcp_stream.peer_addr(),
++            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++            Stream::Https(ssl_stream) => ssl_stream.peer_addr(),
++        }
++    }
++
++    fn shutdown(&mut self, how: Shutdown) -> IoResult<()> {
++        match self {
++            Stream::Http(tcp_stream) => tcp_stream.shutdown(how),
++            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++            Stream::Https(ssl_stream) => ssl_stream.shutdown(how),
++        }
++    }
++}
++
++impl Read for Stream {
++    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
++        match self {
++            Stream::Http(tcp_stream) => tcp_stream.read(buf),
++            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++            Stream::Https(ssl_stream) => ssl_stream.read(buf),
++        }
++    }
++}
++
++impl Write for Stream {
++    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
++        match self {
++            Stream::Http(tcp_stream) => tcp_stream.write(buf),
++            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++            Stream::Https(ssl_stream) => ssl_stream.write(buf),
++        }
++    }
++
++    fn flush(&mut self) -> IoResult<()> {
++        match self {
++            Stream::Http(tcp_stream) => tcp_stream.flush(),
++            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
++            Stream::Https(ssl_stream) => ssl_stream.flush(),
++        }
++    }
++}
++
++pub struct RefinedTcpStream {
++    stream: Stream,
++    close_read: bool,
++    close_write: bool,
++}
++
++impl RefinedTcpStream {
++    pub(crate) fn new<S>(stream: S) -> (RefinedTcpStream, RefinedTcpStream)
++    where
++        S: Into<Stream>,
++    {
++        let stream: Stream = stream.into();
++
++        let (read, write) = (stream.clone(), stream);
++
++        let read = RefinedTcpStream {
++            stream: read,
++            close_read: true,
++            close_write: false,
++        };
++
++        let write = RefinedTcpStream {
++            stream: write,
++            close_read: false,
++            close_write: true,
++        };
++
++        (read, write)
++    }
++
++    /// Returns true if this struct wraps around a secure connection.
++    #[inline]
++    pub(crate) fn secure(&self) -> bool {
++        self.stream.secure()
++    }
++
++    pub(crate) fn peer_addr(&mut self) -> IoResult<Option<SocketAddr>> {
++        self.stream.peer_addr()
++    }
++}
++
++impl Drop for RefinedTcpStream {
++    fn drop(&mut self) {
++        if self.close_read {
++            self.stream.shutdown(Shutdown::Read).ok();
++        }
++
++        if self.close_write {
++            self.stream.shutdown(Shutdown::Write).ok();
++        }
++    }
++}
++
++impl Read for RefinedTcpStream {
++    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
++        self.stream.read(buf)
++    }
++}
++
++impl Write for RefinedTcpStream {
++    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
++        self.stream.write(buf)
++    }
++
++    fn flush(&mut self) -> IoResult<()> {
++        self.stream.flush()
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/util/sequential.rs b/src-tauri/vendor/tiny_http-0.12.0/src/util/sequential.rs
+new file mode 100644
+index 0000000..8ecc3b9
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/util/sequential.rs
+@@ -0,0 +1,174 @@
++use std::io::Result as IoResult;
++use std::io::{Read, Write};
++
++use std::sync::mpsc::channel;
++use std::sync::mpsc::{Receiver, Sender};
++use std::sync::{Arc, Mutex};
++
++use std::mem;
++
++pub struct SequentialReaderBuilder<R>
++where
++    R: Read + Send,
++{
++    inner: SequentialReaderBuilderInner<R>,
++}
++
++enum SequentialReaderBuilderInner<R>
++where
++    R: Read + Send,
++{
++    First(R),
++    NotFirst(Receiver<R>),
++}
++
++pub struct SequentialReader<R>
++where
++    R: Read + Send,
++{
++    inner: SequentialReaderInner<R>,
++    next: Sender<R>,
++}
++
++enum SequentialReaderInner<R>
++where
++    R: Read + Send,
++{
++    MyTurn(R),
++    Waiting(Receiver<R>),
++    Empty,
++}
++
++pub struct SequentialWriterBuilder<W>
++where
++    W: Write + Send,
++{
++    writer: Arc<Mutex<W>>,
++    next_trigger: Option<Receiver<()>>,
++}
++
++pub struct SequentialWriter<W>
++where
++    W: Write + Send,
++{
++    trigger: Option<Receiver<()>>,
++    writer: Arc<Mutex<W>>,
++    on_finish: Sender<()>,
++}
++
++impl<R: Read + Send> SequentialReaderBuilder<R> {
++    pub fn new(reader: R) -> SequentialReaderBuilder<R> {
++        SequentialReaderBuilder {
++            inner: SequentialReaderBuilderInner::First(reader),
++        }
++    }
++}
++
++impl<W: Write + Send> SequentialWriterBuilder<W> {
++    pub fn new(writer: W) -> SequentialWriterBuilder<W> {
++        SequentialWriterBuilder {
++            writer: Arc::new(Mutex::new(writer)),
++            next_trigger: None,
++        }
++    }
++}
++
++impl<R: Read + Send> Iterator for SequentialReaderBuilder<R> {
++    type Item = SequentialReader<R>;
++
++    fn next(&mut self) -> Option<SequentialReader<R>> {
++        let (tx, rx) = channel();
++
++        let inner = mem::replace(&mut self.inner, SequentialReaderBuilderInner::NotFirst(rx));
++
++        match inner {
++            SequentialReaderBuilderInner::First(reader) => Some(SequentialReader {
++                inner: SequentialReaderInner::MyTurn(reader),
++                next: tx,
++            }),
++
++            SequentialReaderBuilderInner::NotFirst(previous) => Some(SequentialReader {
++                inner: SequentialReaderInner::Waiting(previous),
++                next: tx,
++            }),
++        }
++    }
++}
++
++impl<W: Write + Send> Iterator for SequentialWriterBuilder<W> {
++    type Item = SequentialWriter<W>;
++    fn next(&mut self) -> Option<SequentialWriter<W>> {
++        let (tx, rx) = channel();
++        let mut next_next_trigger = Some(rx);
++        ::std::mem::swap(&mut next_next_trigger, &mut self.next_trigger);
++
++        Some(SequentialWriter {
++            trigger: next_next_trigger,
++            writer: self.writer.clone(),
++            on_finish: tx,
++        })
++    }
++}
++
++impl<R: Read + Send> Read for SequentialReader<R> {
++    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
++        let mut reader = match self.inner {
++            SequentialReaderInner::MyTurn(ref mut reader) => return reader.read(buf),
++            SequentialReaderInner::Waiting(ref mut recv) => recv.recv().unwrap(),
++            SequentialReaderInner::Empty => unreachable!(),
++        };
++
++        let result = reader.read(buf);
++        self.inner = SequentialReaderInner::MyTurn(reader);
++        result
++    }
++}
++
++impl<W: Write + Send> Write for SequentialWriter<W> {
++    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
++        if let Some(v) = self.trigger.as_mut() {
++            v.recv().unwrap()
++        }
++        self.trigger = None;
++
++        self.writer.lock().unwrap().write(buf)
++    }
++
++    fn flush(&mut self) -> IoResult<()> {
++        if let Some(v) = self.trigger.as_mut() {
++            v.recv().unwrap()
++        }
++        self.trigger = None;
++
++        self.writer.lock().unwrap().flush()
++    }
++}
++
++impl<R> Drop for SequentialReader<R>
++where
++    R: Read + Send,
++{
++    fn drop(&mut self) {
++        let inner = mem::replace(&mut self.inner, SequentialReaderInner::Empty);
++
++        match inner {
++            SequentialReaderInner::MyTurn(reader) => {
++                self.next.send(reader).ok();
++            }
++            SequentialReaderInner::Waiting(recv) => {
++                let reader = recv.recv().unwrap();
++                self.next.send(reader).ok();
++            }
++            SequentialReaderInner::Empty => (),
++        }
++    }
++}
++
++impl<W> Drop for SequentialWriter<W>
++where
++    W: Write + Send,
++{
++    fn drop(&mut self) {
++        self.on_finish.send(()).ok();
++    }
++}
+diff --git a/src-tauri/vendor/tiny_http-0.12.0/src/util/task_pool.rs b/src-tauri/vendor/tiny_http-0.12.0/src/util/task_pool.rs
+new file mode 100644
+index 0000000..155a34d
+--- /dev/null
++++ b/src-tauri/vendor/tiny_http-0.12.0/src/util/task_pool.rs
+@@ -0,0 +1,137 @@
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Condvar, Mutex};
++use std::thread;
++use std::time::Duration;
++
++/// Manages a collection of threads.
++///
++/// A new thread is created every time all the existing threads are full.
++/// Any idle thread will automatically die after a few seconds.
++pub struct TaskPool {
++    sharing: Arc<Sharing>,
++}
++
++struct Sharing {
++    // list of the tasks to be done by worker threads
++    todo: Mutex<VecDeque<Box<dyn FnMut() + Send>>>,
++
++    // condvar that will be notified whenever a task is added to `todo`
++    condvar: Condvar,
++
++    // number of total worker threads running
++    active_tasks: AtomicUsize,
++
++    // number of idle worker threads
++    waiting_tasks: AtomicUsize,
++}
++
++/// Minimum number of active threads.
++static MIN_THREADS: usize = 4;
++
++struct Registration<'a> {
++    nb: &'a AtomicUsize,
++}
++
++impl<'a> Registration<'a> {
++    fn new(nb: &'a AtomicUsize) -> Registration<'a> {
++        nb.fetch_add(1, Ordering::Release);
++        Registration { nb }
++    }
++}
++
++impl<'a> Drop for Registration<'a> {
++    fn drop(&mut self) {
++        self.nb.fetch_sub(1, Ordering::Release);
++    }
++}
++
++impl TaskPool {
++    pub fn new() -> TaskPool {
++        let pool = TaskPool {
++            sharing: Arc::new(Sharing {
++                todo: Mutex::new(VecDeque::new()),
++                condvar: Condvar::new(),
++                active_tasks: AtomicUsize::new(0),
++                waiting_tasks: AtomicUsize::new(0),
++            }),
++        };
++
++        for _ in 0..MIN_THREADS {
++            pool.add_thread(None)
++        }
++
++        pool
++    }
++
++    /// Executes a function in a thread.
++    /// If no thread is available, spawns a new one.
++    pub fn spawn(&self, code: Box<dyn FnMut() + Send>) {
++        let mut queue = self.sharing.todo.lock().unwrap();
++
++        if self.sharing.waiting_tasks.load(Ordering::Acquire) == 0 {
++            self.add_thread(Some(code));
++        } else {
++            queue.push_back(code);
++            self.sharing.condvar.notify_one();
++        }
++    }
++
++    fn add_thread(&self, initial_fn: Option<Box<dyn FnMut() + Send>>) {
++        let sharing = self.sharing.clone();
++
++        thread::spawn(move || {
++            let sharing = sharing;
++            let _active_guard = Registration::new(&sharing.active_tasks);
++
++            if let Some(mut f) = initial_fn {
++                f();
++            }
++
++            loop {
++                let mut task: Box<dyn FnMut() + Send> = {
++                    let mut todo = sharing.todo.lock().unwrap();
++
++                    let task;
++                    loop {
++                        if let Some(poped_task) = todo.pop_front() {
++                            task = poped_task;
++                            break;
++                        }
++                        let _waiting_guard = Registration::new(&sharing.waiting_tasks);
++
++                        let received =
++                            if sharing.active_tasks.load(Ordering::Acquire) <= MIN_THREADS {
++                                todo = sharing.condvar.wait(todo).unwrap();
++                                true
++                            } else {
++                                let (new_lock, waitres) = sharing
++                                    .condvar
++                                    .wait_timeout(todo, Duration::from_millis(5000))
++                                    .unwrap();
++                                todo = new_lock;
++                                !waitres.timed_out()
++                            };
++
++                        if !received && todo.is_empty() {
++                            return;
++                        }
++                    }
++
++                    task
++                };
++
++                task();
++            }
++        });
++    }
++}
++
++impl Drop for TaskPool {
++    fn drop(&mut self) {
++        self.sharing
++            .active_tasks
++            .store(999_999_999, Ordering::Release);
++        self.sharing.condvar.notify_all();
++    }
++}

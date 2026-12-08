@@ -1,0 +1,193 @@
+# Review package: 2c0fedc..HEAD
+
+## Commits
+257045f fix: harden existing config permissions at startup and lock account deletion
+
+## Files changed
+ src-tauri/src/auth/storage.rs     | 51 +++++++++++++++++++++++++++++++++++++++
+ src-tauri/src/commands/account.rs |  2 ++
+ src-tauri/src/lib.rs              |  3 +++
+ src-tauri/src/web.rs              |  3 +++
+ 4 files changed, 59 insertions(+)
+
+## Diff
+diff --git a/src-tauri/src/auth/storage.rs b/src-tauri/src/auth/storage.rs
+index 985b5e0..0135237 100644
+--- a/src-tauri/src/auth/storage.rs
++++ b/src-tauri/src/auth/storage.rs
+@@ -169,20 +169,42 @@ pub fn mutate_accounts<R>(f: impl FnOnce(&mut AccountsStore) -> Result<R>) -> Re
+     let mut store = load_accounts()?;
+     let snapshot = serde_json::to_vec(&store).context("Failed to serialize accounts store")?;
+     let result = f(&mut store)?;
+     let updated = serde_json::to_vec(&store).context("Failed to serialize accounts store")?;
+     if updated != snapshot {
+         save_accounts(&store)?;
+     }
+     Ok(result)
+ }
+ 
++/// Tighten permissions of an existing install (dir 0700, accounts.json and
++/// settings.json 0600) without waiting for the first save. Does nothing if the
++/// config dir does not exist; never touches `~/.codex`. No-op on non-Unix.
++pub fn harden_config_permissions() -> Result<()> {
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let dir = get_config_dir()?;
++        if !dir.is_dir() {
++            return Ok(());
++        }
++        ensure_private_dir(&dir)?;
++        for file in [get_accounts_file()?, get_settings_file()?] {
++            if file.is_file() {
++                fs::set_permissions(&file, fs::Permissions::from_mode(0o600))
++                    .with_context(|| format!("Failed to restrict {}", file.display()))?;
++            }
++        }
++    }
++    Ok(())
++}
++
+ /// Test-only: write a store directly (bypasses the lock; for single-threaded seeding).
+ #[cfg(test)]
+ pub(crate) fn seed_accounts_for_test(store: &AccountsStore) -> Result<()> {
+     save_accounts(store)
+ }
+ 
+ /// Add a new account to the store
+ pub fn add_account(account: StoredAccount) -> Result<StoredAccount> {
+     mutate_accounts(|store| add_account_to_store(store, account))
+ }
+@@ -459,20 +481,49 @@ mod mutation_tests {
+     fn mutate_without_change_skips_write() {
+         let (_home, _) = seeded(1);
+         let path = get_accounts_file().unwrap();
+         let before = fs::metadata(&path).unwrap().modified().unwrap();
+         std::thread::sleep(Duration::from_millis(10));
+         mutate_accounts(|_| Ok(())).unwrap();
+         let after = fs::metadata(&path).unwrap().modified().unwrap();
+         assert_eq!(before, after);
+     }
+ 
++    #[cfg(unix)]
++    #[test]
++    fn harden_config_permissions_tightens_existing_install() {
++        use std::os::unix::fs::PermissionsExt;
++        let _home = TestHome::new();
++        let dir = get_config_dir().unwrap();
++        fs::create_dir_all(&dir).unwrap();
++        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
++        for name in ["accounts.json", "settings.json"] {
++            let f = dir.join(name);
++            fs::write(&f, b"{}").unwrap();
++            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
++        }
++
++        harden_config_permissions().unwrap();
++
++        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
++        assert_eq!(mode(&dir), 0o700);
++        assert_eq!(mode(&dir.join("accounts.json")), 0o600);
++        assert_eq!(mode(&dir.join("settings.json")), 0o600);
++    }
++
++    #[test]
++    fn harden_config_permissions_missing_dir_is_ok_and_not_created() {
++        let _home = TestHome::new();
++        harden_config_permissions().unwrap();
++        assert!(!get_config_dir().unwrap().exists());
++    }
++
+     #[cfg(unix)]
+     #[test]
+     fn save_tightens_existing_dir_and_file() {
+         use std::os::unix::fs::PermissionsExt;
+         let home = TestHome::new();
+         let dir = get_config_dir().unwrap();
+         fs::create_dir_all(&dir).unwrap();
+         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+         let file = dir.join("accounts.json");
+         fs::write(
+diff --git a/src-tauri/src/commands/account.rs b/src-tauri/src/commands/account.rs
+index 6b1feee..f75a388 100644
+--- a/src-tauri/src/commands/account.rs
++++ b/src-tauri/src/commands/account.rs
+@@ -200,20 +200,22 @@ pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
+             }
+         }
+     }
+ 
+     Ok(())
+ }
+ 
+ /// Remove an account
+ #[tauri::command]
+ pub async fn delete_account(account_id: String) -> Result<(), String> {
++    // Serialize with switch_account so auth.json is never written for a deleted account.
++    let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
+     remove_account(&account_id).map_err(|e| e.to_string())?;
+     Ok(())
+ }
+ 
+ /// Rename an account
+ #[tauri::command]
+ pub async fn rename_account(account_id: String, new_name: String) -> Result<(), String> {
+     crate::auth::storage::update_account_metadata(&account_id, Some(new_name), None, None, None)
+         .map_err(|e| e.to_string())?;
+     Ok(())
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 1a715e8..927899c 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -22,20 +22,23 @@ use commands::{
+ };
+ use tauri::Emitter;
+ 
+ #[cfg_attr(mobile, tauri::mobile_entry_point)]
+ pub fn run() {
+     tauri::Builder::default()
+         .plugin(tauri_plugin_opener::init())
+         .plugin(tauri_plugin_dialog::init())
+         .plugin(tauri_plugin_process::init())
+         .setup(|app| {
++            if let Err(err) = auth::harden_config_permissions() {
++                eprintln!("[Startup] Failed to harden config permissions: {err:#}");
++            }
+             #[cfg(desktop)]
+             {
+                 app.handle()
+                     .plugin(tauri_plugin_updater::Builder::new().build())?;
+                 app_menu::setup(app.handle())?;
+                 tray::setup(app.handle())?;
+             }
+             Ok(())
+         })
+         .on_window_event(|window, event| {
+diff --git a/src-tauri/src/web.rs b/src-tauri/src/web.rs
+index 56e2615..04ff0e5 100644
+--- a/src-tauri/src/web.rs
++++ b/src-tauri/src/web.rs
+@@ -72,20 +72,23 @@ struct UploadEncryptedArgs {
+     contents_base64: String,
+ }
+ 
+ #[derive(Debug, Deserialize)]
+ struct FileImportArgs {
+     path: String,
+     name: String,
+ }
+ 
+ pub fn run_lan_server(host: &str, port: u16) -> anyhow::Result<()> {
++    if let Err(err) = crate::auth::harden_config_permissions() {
++        eprintln!("[Startup] Failed to harden config permissions: {err:#}");
++    }
+     let address = format!("{host}:{port}");
+     let server = Server::http(&address)
+         .map_err(|err| anyhow::anyhow!("Failed to bind HTTP server on {address}: {err}"))?;
+     let runtime = Runtime::new().context("Failed to start async runtime")?;
+     let dist_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+         .join("..")
+         .join("dist");
+ 
+     println!("Codex Switcher web server listening on http://{address}");
+     println!("Serving static files from {}", dist_dir.display());

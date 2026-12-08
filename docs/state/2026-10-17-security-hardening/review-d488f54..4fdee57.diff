@@ -1,0 +1,189 @@
+# Review package: d488f54..4fdee57
+
+## Commits
+4fdee57 fix: web token storage key, hash stripping, and in-memory fallback
+
+## Files changed
+ src/lib/platform.ts    | 47 ++++++++++++++++++++++++++++++++---------------
+ tests/webToken.test.ts | 48 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 80 insertions(+), 15 deletions(-)
+
+## Diff
+diff --git a/src/lib/platform.ts b/src/lib/platform.ts
+index 5410476..73b017c 100644
+--- a/src/lib/platform.ts
++++ b/src/lib/platform.ts
+@@ -1,63 +1,80 @@
+ import type { ImportAccountsSummary } from "../types";
+ 
+ export type FileSource = string | File;
+ 
+ export function isTauriRuntime(): boolean {
+   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+ }
+ 
+-export const WEB_TOKEN_STORAGE_KEY = "codex-switcher-web-token";
++export const WEB_TOKEN_STORAGE_KEY = "codexSwitcherWebToken";
+ 
+ const WEB_AUTH_ERROR =
+   "Web access token missing or invalid \u2014 reopen the URL printed by codex-web";
+ 
+ export function extractTokenFromHash(hash: string): string | null {
+   const params = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash);
+   const token = params.get("token");
+   return token ? token : null;
+ }
+ 
+ export function webAuthErrorMessage(status: number): string | null {
+   return status === 401 ? WEB_AUTH_ERROR : null;
+ }
+ 
+ export function isValidNewPassphrase(p: string): boolean {
+   return [...p].length >= 12;
+ }
+ 
++let memoryWebToken: string | null = null;
++
+ function readStoredWebToken(): string | null {
+   try {
+-    return globalThis.sessionStorage?.getItem(WEB_TOKEN_STORAGE_KEY) ?? null;
++    const stored = globalThis.sessionStorage?.getItem(WEB_TOKEN_STORAGE_KEY);
++    if (stored) return stored;
+   } catch {
+-    return null;
++    // Storage unavailable (privacy mode); use the in-memory copy.
+   }
++  return memoryWebToken;
+ }
+ 
+-function captureWebTokenFromUrl(): void {
+-  if (typeof window === "undefined" || isTauriRuntime()) return;
+-  const token = extractTokenFromHash(window.location.hash);
+-  if (!token) return;
++export function captureWebTokenFromLocation(
++  loc: { hash: string; pathname: string; search: string },
++  history: { replaceState(data: unknown, unused: string, url?: string | null): void },
++  storage: { setItem(key: string, value: string): void } | null | undefined
++): void {
++  if (!loc.hash.includes("token=")) return;
++  const token = extractTokenFromHash(loc.hash);
++  if (token) {
++    memoryWebToken = token;
++    try {
++      storage?.setItem(WEB_TOKEN_STORAGE_KEY, token);
++    } catch {
++      // Storage unavailable; the in-memory copy still authenticates this page.
++    }
++  }
+   try {
+-    window.sessionStorage.setItem(WEB_TOKEN_STORAGE_KEY, token);
++    history.replaceState(null, "", loc.pathname + loc.search);
+   } catch {
+-    // Storage unavailable; the token is still stripped from the URL below.
++    // Ignore history failures.
+   }
++}
++
++function captureWebTokenFromUrl(): void {
++  if (typeof window === "undefined" || isTauriRuntime()) return;
++  let storage: Storage | null = null;
+   try {
+-    window.history.replaceState(
+-      null,
+-      "",
+-      window.location.pathname + window.location.search
+-    );
++    storage = window.sessionStorage;
+   } catch {
+-    // Ignore history failures.
++    storage = null;
+   }
++  captureWebTokenFromLocation(window.location, window.history, storage);
+ }
+ 
+ captureWebTokenFromUrl();
+ 
+ export async function invokeBackend<T>(
+   command: string,
+   args?: Record<string, unknown>
+ ): Promise<T> {
+   if (isTauriRuntime()) {
+     const { invoke } = await import("@tauri-apps/api/core");
+diff --git a/tests/webToken.test.ts b/tests/webToken.test.ts
+index 67969ca..6ea7b0a 100644
+--- a/tests/webToken.test.ts
++++ b/tests/webToken.test.ts
+@@ -1,14 +1,15 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ import {
+   WEB_TOKEN_STORAGE_KEY,
++  captureWebTokenFromLocation,
+   extractTokenFromHash,
+   invokeBackend,
+   isValidNewPassphrase,
+   webAuthErrorMessage,
+ } from "../src/lib/platform.ts";
+ 
+ const AUTH_MESSAGE =
+   "Web access token missing or invalid — reopen the URL printed by codex-web";
+ 
+ test("extractTokenFromHash parses the token fragment", () => {
+@@ -55,10 +56,57 @@ test("invokeBackend sends the bearer token and maps 401", async () => {
+     if (sessionDesc) Object.defineProperty(globalThis, "sessionStorage", sessionDesc);
+     else delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
+   }
+ });
+ 
+ test("isValidNewPassphrase counts Unicode scalars", () => {
+   assert.equal(isValidNewPassphrase("abcdefghijkl"), true);
+   assert.equal(isValidNewPassphrase("😀😀😀😀😀😀"), false);
+   assert.equal(isValidNewPassphrase("ééééééééééé1"), true);
+ });
++
++test("storage key matches the spec", () => {
++  assert.equal(WEB_TOKEN_STORAGE_KEY, "codexSwitcherWebToken");
++});
++
++test("hash is stripped whenever it contains token=, even if empty", () => {
++  const urls: Array<string | null | undefined> = [];
++  const history = { replaceState: (_d: unknown, _u: string, url?: string | null) => void urls.push(url) };
++  const stored: string[] = [];
++  const storage = { setItem: (_k: string, v: string) => void stored.push(v) };
++  captureWebTokenFromLocation({ hash: "#token=", pathname: "/p", search: "?q=1" }, history, storage);
++  assert.deepEqual(urls, ["/p?q=1"]);
++  assert.deepEqual(stored, []);
++  captureWebTokenFromLocation({ hash: "#foo=1", pathname: "/p", search: "" }, history, storage);
++  assert.equal(urls.length, 1);
++});
++
++test("token survives a throwing sessionStorage via in-memory fallback", async () => {
++  const realFetch = globalThis.fetch;
++  const sessionDesc = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
++  const boom = () => {
++    throw new Error("denied");
++  };
++  Object.defineProperty(globalThis, "sessionStorage", {
++    configurable: true,
++    value: { getItem: boom, setItem: boom },
++  });
++  const calls: RequestInit[] = [];
++  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
++    calls.push(init ?? {});
++    return new Response("{}", { status: 200 });
++  }) as typeof fetch;
++  try {
++    captureWebTokenFromLocation(
++      { hash: "#token=memtok", pathname: "/", search: "" },
++      { replaceState: () => {} },
++      globalThis.sessionStorage
++    );
++    await invokeBackend("list_accounts");
++    const headers = calls[0].headers as Record<string, string>;
++    assert.equal(headers.Authorization, "Bearer memtok");
++  } finally {
++    globalThis.fetch = realFetch;
++    if (sessionDesc) Object.defineProperty(globalThis, "sessionStorage", sessionDesc);
++    else delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
++  }
++});

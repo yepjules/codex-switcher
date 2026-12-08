@@ -1,0 +1,1846 @@
+# Review package: b31fe47..HEAD
+
+## Commits
+2c0fedc fix: ignore stray OAuth callbacks instead of aborting login
+31a6597 fix: add connect and request timeouts to all HTTP calls
+d1f8822 fix: serialize account store mutations and write secrets atomically
+df60a01 feat: add atomic private file writer
+
+## Files changed
+ src-tauri/src/api/http.rs               |  27 ++
+ src-tauri/src/api/mod.rs                |   1 +
+ src-tauri/src/api/usage.rs              |   6 +-
+ src-tauri/src/auth/mod.rs               |   1 +
+ src-tauri/src/auth/oauth_server.rs      | 148 ++++++++---
+ src-tauri/src/auth/secure_fs.rs         | 273 ++++++++++++++++++++
+ src-tauri/src/auth/storage.rs           | 437 +++++++++++++++++++++-----------
+ src-tauri/src/auth/switcher.rs          |  16 +-
+ src-tauri/src/auth/test_support.rs      |  29 +++
+ src-tauri/src/auth/token_refresh.rs     |  39 +--
+ src-tauri/src/commands/account.rs       |  60 +++--
+ src-tauri/src/commands/account_stats.rs |   4 +-
+ src-tauri/src/commands/oauth_tests.rs   |   9 +-
+ 13 files changed, 809 insertions(+), 241 deletions(-)
+
+## Diff
+diff --git a/src-tauri/src/api/http.rs b/src-tauri/src/api/http.rs
+new file mode 100644
+index 0000000..463fae1
+--- /dev/null
++++ b/src-tauri/src/api/http.rs
+@@ -0,0 +1,27 @@
++//! Shared HTTP client with connect and request timeouts.
++
++use std::sync::OnceLock;
++use std::time::Duration;
++
++/// Process-wide client: 10 s connect timeout, 30 s total request timeout.
++/// A per-request `.timeout(..)` overrides the total timeout.
++pub fn http_client() -> &'static reqwest::Client {
++    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
++    CLIENT.get_or_init(|| {
++        reqwest::Client::builder()
++            .connect_timeout(Duration::from_secs(10))
++            .timeout(Duration::from_secs(30))
++            .build()
++            .expect("static reqwest config")
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::http_client;
++
++    #[test]
++    fn http_client_is_singleton() {
++        assert!(std::ptr::eq(http_client(), http_client()));
++    }
++}
+diff --git a/src-tauri/src/api/mod.rs b/src-tauri/src/api/mod.rs
+index 06091ba..c6e8a36 100644
+--- a/src-tauri/src/api/mod.rs
++++ b/src-tauri/src/api/mod.rs
+@@ -1,5 +1,6 @@
+ //! API client module
+ 
++pub mod http;
+ pub mod usage;
+ 
+ pub use usage::*;
+diff --git a/src-tauri/src/api/usage.rs b/src-tauri/src/api/usage.rs
+index e51c821..376201f 100644
+--- a/src-tauri/src/api/usage.rs
++++ b/src-tauri/src/api/usage.rs
+@@ -219,21 +219,21 @@ async fn warmup_with_chatgpt_auth(account: &StoredAccount) -> Result<()> {
+         anyhow::bail!("ChatGPT warm-up failed with status {status}");
+     }
+ 
+     let body = response.text().await.unwrap_or_default();
+     log_warmup_response("ChatGPT", &body, true);
+ 
+     Ok(())
+ }
+ 
+ async fn warmup_with_api_key(api_key: &str) -> Result<()> {
+-    let client = reqwest::Client::new();
++    let client = crate::api::http::http_client();
+     let payload = build_warmup_payload(false, true);
+     let response = client
+         .post(format!("{OPENAI_API}/responses"))
+         .header(USER_AGENT, BROWSER_USER_AGENT)
+         .header(AUTHORIZATION, format!("Bearer {api_key}"))
+         .json(&payload)
+         .send()
+         .await
+         .context("Failed to send API key warm-up request")?;
+ 
+@@ -356,37 +356,37 @@ async fn send_chatgpt_usage_request(
+         chatgpt_account_id,
+     )
+     .await
+ }
+ 
+ async fn send_chatgpt_get_request(
+     url: &str,
+     access_token: &str,
+     chatgpt_account_id: Option<&str>,
+ ) -> Result<reqwest::Response> {
+-    let client = reqwest::Client::new();
++    let client = crate::api::http::http_client();
+     let headers = build_chatgpt_headers(access_token, chatgpt_account_id)?;
+ 
+     client
+         .get(url)
+         .headers(headers)
+         .send()
+         .await
+         .with_context(|| format!("Failed to send GET request to {url}"))
+ }
+ 
+ async fn send_chatgpt_warmup_request(
+     access_token: &str,
+     chatgpt_account_id: Option<&str>,
+     stream: bool,
+ ) -> Result<reqwest::Response> {
+-    let client = reqwest::Client::new();
++    let client = crate::api::http::http_client();
+     let headers = build_chatgpt_headers(access_token, chatgpt_account_id)?;
+     let payload = build_warmup_payload(stream, false);
+ 
+     client
+         .post(CHATGPT_CODEX_RESPONSES_API)
+         .headers(headers)
+         .json(&payload)
+         .send()
+         .await
+         .context("Failed to send ChatGPT warm-up request")
+diff --git a/src-tauri/src/auth/mod.rs b/src-tauri/src/auth/mod.rs
+index a15ea20..c47ad46 100644
+--- a/src-tauri/src/auth/mod.rs
++++ b/src-tauri/src/auth/mod.rs
+@@ -1,13 +1,14 @@
+ //! Authentication module
+ 
+ pub mod oauth_server;
++pub mod secure_fs;
+ pub mod storage;
+ pub mod switcher;
+ pub mod token_refresh;
+ 
+ #[cfg(test)]
+ pub(crate) mod test_support;
+ 
+ // ponytail: refreshes are rare; one global lock keeps auth.json and accounts.json ordered.
+ pub(crate) static AUTH_OPERATION_LOCK: tokio::sync::Mutex<()> =
+     tokio::sync::Mutex::const_new(());
+diff --git a/src-tauri/src/auth/oauth_server.rs b/src-tauri/src/auth/oauth_server.rs
+index 9f76a68..13a1d24 100644
+--- a/src-tauri/src/auth/oauth_server.rs
++++ b/src-tauri/src/auth/oauth_server.rs
+@@ -86,21 +86,21 @@ struct TokenResponse {
+ }
+ 
+ /// Exchange authorization code for tokens
+ async fn exchange_code_for_tokens(
+     issuer: &str,
+     client_id: &str,
+     redirect_uri: &str,
+     pkce: &PkceCodes,
+     code: &str,
+ ) -> Result<TokenResponse> {
+-    let client = reqwest::Client::new();
++    let client = crate::api::http::http_client();
+ 
+     let body = format!(
+         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
+         urlencoding::encode(code),
+         urlencoding::encode(redirect_uri),
+         urlencoding::encode(client_id),
+         urlencoding::encode(&pkce.code_verifier)
+     );
+ 
+     let resp = client
+@@ -245,20 +245,51 @@ async fn run_oauth_server(
+                 return Ok(OAuthLoginResult { account });
+             }
+             HandleResult::Error(e) => {
+                 server.unblock();
+                 return Err(e);
+             }
+         }
+     }
+ }
+ 
++enum CallbackAction {
++    /// Respond 400 with this constant body and keep waiting.
++    Ignore(&'static str),
++    /// Terminate the login with this error.
++    Fail(String),
++    /// State verified and code present: exchange it.
++    Exchange(String),
++}
++
++/// State is verified before both the error and code branches, so a stray or
++/// forged request can neither abort the login nor inject a code.
++fn classify_callback(
++    params: &std::collections::HashMap<String, String>,
++    expected_state: &str,
++) -> CallbackAction {
++    if params.get("state").map(String::as_str) != Some(expected_state) {
++        return CallbackAction::Ignore("State mismatch");
++    }
++    if let Some(error) = params.get("error") {
++        let error_desc = params
++            .get("error_description")
++            .map(String::as_str)
++            .unwrap_or("Unknown error");
++        return CallbackAction::Fail(format!("OAuth error: {error} - {error_desc}"));
++    }
++    match params.get("code") {
++        Some(code) if !code.is_empty() => CallbackAction::Exchange(code.clone()),
++        _ => CallbackAction::Fail("Missing authorization code".to_string()),
++    }
++}
++
+ enum HandleResult {
+     Continue,
+     Success(StoredAccount),
+     Error(anyhow::Error),
+ }
+ 
+ async fn handle_oauth_request(
+     request: Request,
+     pkce: &PkceCodes,
+     expected_state: &str,
+@@ -279,55 +310,41 @@ async fn handle_oauth_request(
+     if path == "/auth/callback" {
+         println!("[OAuth] Received callback request");
+         let params: std::collections::HashMap<String, String> =
+             parsed.query_pairs().into_owned().collect();
+ 
+         println!(
+             "[OAuth] Callback params: {:?}",
+             params.keys().collect::<Vec<_>>()
+         );
+ 
+-        // Check for error response
+-        if let Some(error) = params.get("error") {
+-            let error_desc = params
+-                .get("error_description")
+-                .map(|s| s.as_str())
+-                .unwrap_or("Unknown error");
+-            println!("[OAuth] Error from provider: {error} - {error_desc}");
+-            let _ = request.respond(
+-                Response::from_string(format!("OAuth Error: {error} - {error_desc}"))
+-                    .with_status_code(400),
+-            );
+-            return HandleResult::Error(anyhow::anyhow!("OAuth error: {error} - {error_desc}"));
+-        }
+-
+-        // Verify state
+-        if params.get("state").map(String::as_str) != Some(expected_state) {
+-            println!("[OAuth] State mismatch!");
+-            let _ = request.respond(Response::from_string("State mismatch").with_status_code(400));
+-            return HandleResult::Error(anyhow::anyhow!("OAuth state mismatch"));
+-        }
+-
+-        println!("[OAuth] State verified OK");
+-
+-        // Get the authorization code
+-        let code = match params.get("code") {
+-            Some(c) if !c.is_empty() => c.clone(),
+-            _ => {
+-                println!("[OAuth] Missing authorization code");
+-                let _ = request.respond(
+-                    Response::from_string("Missing authorization code").with_status_code(400),
+-                );
+-                return HandleResult::Error(anyhow::anyhow!("Missing authorization code"));
++        let code = match classify_callback(&params, expected_state) {
++            CallbackAction::Ignore(body) => {
++                // Stray or forged request: keep waiting for the real callback.
++                println!("[OAuth] Ignoring callback: {body}");
++                let _ = request.respond(Response::from_string(body).with_status_code(400));
++                return HandleResult::Continue;
+             }
++            CallbackAction::Fail(msg) => {
++                println!("[OAuth] Callback failed: {msg}");
++                let body = match msg.strip_prefix("OAuth error: ") {
++                    Some(rest) => format!("OAuth Error: {rest}"),
++                    None => msg.clone(),
++                };
++                let _ = request.respond(Response::from_string(body).with_status_code(400));
++                return HandleResult::Error(anyhow::anyhow!(msg));
++            }
++            CallbackAction::Exchange(code) => code,
+         };
+ 
++        println!("[OAuth] State verified OK");
++
+         println!("[OAuth] Got authorization code, exchanging for tokens...");
+ 
+         // Exchange code for tokens
+         match exchange_code_for_tokens(DEFAULT_ISSUER, CLIENT_ID, redirect_uri, pkce, &code).await {
+             Ok(tokens) => {
+                 println!("[OAuth] Token exchange successful!");
+                 // Parse claims from ID token
+                 let claims = parse_chatgpt_id_token_claims(&tokens.id_token);
+ 
+                 // Create the account
+@@ -388,10 +405,75 @@ async fn handle_oauth_request(
+     HandleResult::Continue
+ }
+ 
+ /// Wait for the OAuth login to complete
+ pub async fn wait_for_oauth_login(
+     rx: oneshot::Receiver<Result<OAuthLoginResult>>,
+ ) -> Result<StoredAccount> {
+     let result = rx.await.context("OAuth login was cancelled")??;
+     Ok(result.account)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{classify_callback, CallbackAction};
++    use std::collections::HashMap;
++
++    fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
++        pairs
++            .iter()
++            .map(|(k, v)| (k.to_string(), v.to_string()))
++            .collect()
++    }
++
++    fn assert_ignored(action: CallbackAction) {
++        assert!(matches!(action, CallbackAction::Ignore("State mismatch")));
++    }
++
++    #[test]
++    fn missing_state_with_code_is_ignored() {
++        assert_ignored(classify_callback(&params(&[("code", "abc")]), "s"));
++    }
++
++    #[test]
++    fn wrong_state_with_error_is_ignored() {
++        assert_ignored(classify_callback(
++            &params(&[("state", "bad"), ("error", "access_denied")]),
++            "s",
++        ));
++    }
++
++    #[test]
++    fn missing_state_with_error_is_ignored() {
++        assert_ignored(classify_callback(&params(&[("error", "x")]), "s"));
++    }
++
++    #[test]
++    fn right_state_with_error_fails() {
++        let action = classify_callback(
++            &params(&[("state", "s"), ("error", "x"), ("error_description", "y")]),
++            "s",
++        );
++        match action {
++            CallbackAction::Fail(msg) => assert!(msg.contains('x') && msg.contains('y')),
++            _ => panic!("expected Fail"),
++        }
++    }
++
++    #[test]
++    fn right_state_with_code_exchanges() {
++        let action = classify_callback(&params(&[("state", "s"), ("code", "abc")]), "s");
++        assert!(matches!(action, CallbackAction::Exchange(ref c) if c == "abc"));
++    }
++
++    #[test]
++    fn right_state_with_empty_code_fails() {
++        let action = classify_callback(&params(&[("state", "s"), ("code", "")]), "s");
++        assert!(matches!(action, CallbackAction::Fail(ref m) if m == "Missing authorization code"));
++    }
++
++    #[test]
++    fn right_state_without_code_or_error_fails() {
++        let action = classify_callback(&params(&[("state", "s")]), "s");
++        assert!(matches!(action, CallbackAction::Fail(ref m) if m == "Missing authorization code"));
++    }
++}
+diff --git a/src-tauri/src/auth/secure_fs.rs b/src-tauri/src/auth/secure_fs.rs
+new file mode 100644
+index 0000000..afc4984
+--- /dev/null
++++ b/src-tauri/src/auth/secure_fs.rs
+@@ -0,0 +1,273 @@
++//! Atomic, private (0600/0700) file writes for secrets and settings.
++
++use std::fs;
++use std::io::Write;
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++
++use anyhow::{Context, Result};
++use rand::RngCore;
++
++/// Retry `rename` on transient sharing violations (Windows: Codex or antivirus
++/// holding the destination open). 1 initial attempt plus up to `retries` more.
++fn rename_with_retry(
++    from: &Path,
++    to: &Path,
++    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
++    retries: u32,
++    delay: Duration,
++) -> std::io::Result<()> {
++    let mut attempt = 0;
++    loop {
++        match rename(from, to) {
++            Ok(()) => return Ok(()),
++            Err(e) => {
++                let retryable = e.kind() == std::io::ErrorKind::PermissionDenied
++                    || e.raw_os_error() == Some(32);
++                if !retryable || attempt >= retries {
++                    return Err(e);
++                }
++                attempt += 1;
++                std::thread::sleep(delay);
++            }
++        }
++    }
++}
++
++fn create_dir_private(path: &Path) -> Result<()> {
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::DirBuilderExt;
++        fs::DirBuilder::new()
++            .recursive(true)
++            .mode(0o700)
++            .create(path)
++            .with_context(|| format!("Failed to create directory: {}", path.display()))
++    }
++    #[cfg(not(unix))]
++    {
++        fs::create_dir_all(path)
++            .with_context(|| format!("Failed to create directory: {}", path.display()))
++    }
++}
++
++/// Create `path` if missing and, on Unix, force mode 0700 even when it already
++/// exists (migrates older 0755 installs). Only call for directories this app
++/// owns (`~/.codex-switcher`), never `~/.codex`.
++pub fn ensure_private_dir(path: &Path) -> Result<()> {
++    create_dir_private(path)?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
++            .with_context(|| format!("Failed to restrict directory: {}", path.display()))?;
++    }
++    Ok(())
++}
++
++/// Atomically write `bytes` to `path` with mode 0600 (Unix).
++///
++/// If `path` is a symlink (e.g. a dotfile-managed `~/.codex/auth.json`), the
++/// link is resolved and the target is replaced, so the link itself survives.
++pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
++    let target: PathBuf = match fs::symlink_metadata(path) {
++        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)
++            .with_context(|| format!("Failed to resolve symlink: {}", path.display()))?,
++        _ => path.to_path_buf(),
++    };
++
++    let parent = match target.parent() {
++        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
++        _ => PathBuf::from("."),
++    };
++    create_dir_private(&parent)?;
++
++    let file_name = target
++        .file_name()
++        .context("Path has no file name")?
++        .to_string_lossy()
++        .into_owned();
++    let mut rnd = [0u8; 8];
++    rand::rng().fill_bytes(&mut rnd);
++    let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
++    let tmp = parent.join(format!(".{file_name}.tmp-{}-{hex}", std::process::id()));
++
++    let result = (|| -> Result<()> {
++        let mut opts = fs::OpenOptions::new();
++        opts.write(true).create_new(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            opts.mode(0o600);
++        }
++        let mut file = opts
++            .open(&tmp)
++            .with_context(|| format!("Failed to create temp file: {}", tmp.display()))?;
++        file.write_all(bytes)
++            .with_context(|| format!("Failed to write temp file: {}", tmp.display()))?;
++        file.sync_all()
++            .with_context(|| format!("Failed to sync temp file: {}", tmp.display()))?;
++        drop(file);
++
++        let retries = if cfg!(windows) { 5 } else { 0 };
++        rename_with_retry(
++            &tmp,
++            &target,
++            |a, b| fs::rename(a, b),
++            retries,
++            Duration::from_millis(50),
++        )
++        .with_context(|| format!("Failed to replace file: {}", target.display()))?;
++        Ok(())
++    })();
++
++    if let Err(e) = result {
++        let _ = fs::remove_file(&tmp);
++        return Err(e);
++    }
++
++    #[cfg(unix)]
++    {
++        // Best effort: persist the rename.
++        if let Ok(dir) = fs::File::open(&parent) {
++            let _ = dir.sync_all();
++        }
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cell::Cell;
++
++    fn tmpdir() -> PathBuf {
++        let d = std::env::temp_dir().join(format!("secure-fs-test-{}", uuid::Uuid::new_v4()));
++        fs::create_dir_all(&d).unwrap();
++        d
++    }
++
++    #[cfg(unix)]
++    fn mode(p: &Path) -> u32 {
++        use std::os::unix::fs::PermissionsExt;
++        fs::metadata(p).unwrap().permissions().mode() & 0o777
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn writes_file_with_0600_and_no_temp_left() {
++        let d = tmpdir();
++        let f = d.join("a.json");
++        write_private_file(&f, b"hello").unwrap();
++        assert_eq!(fs::read(&f).unwrap(), b"hello");
++        assert_eq!(mode(&f), 0o600);
++        for e in fs::read_dir(&d).unwrap() {
++            let n = e.unwrap().file_name().to_string_lossy().into_owned();
++            assert!(!n.starts_with(".a.json.tmp-"), "leftover temp {n}");
++        }
++        let _ = fs::remove_dir_all(&d);
++    }
++
++    #[test]
++    fn replaces_existing_file_atomically() {
++        let d = tmpdir();
++        let f = d.join("a.json");
++        write_private_file(&f, b"a").unwrap();
++        write_private_file(&f, b"b").unwrap();
++        assert_eq!(fs::read(&f).unwrap(), b"b");
++        let _ = fs::remove_dir_all(&d);
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn creates_missing_parent_with_0700() {
++        let d = tmpdir();
++        let sub = d.join("sub");
++        write_private_file(&sub.join("a.json"), b"x").unwrap();
++        assert_eq!(mode(&sub), 0o700);
++        let _ = fs::remove_dir_all(&d);
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn ensure_private_dir_tightens_existing_0755() {
++        use std::os::unix::fs::PermissionsExt;
++        let d = tmpdir();
++        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
++        ensure_private_dir(&d).unwrap();
++        assert_eq!(mode(&d), 0o700);
++        let _ = fs::remove_dir_all(&d);
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn writes_through_symlink_and_preserves_link() {
++        let d = tmpdir();
++        let target = d.join("target");
++        let link = d.join("link");
++        fs::write(&target, b"old").unwrap();
++        std::os::unix::fs::symlink(&target, &link).unwrap();
++        write_private_file(&link, b"x").unwrap();
++        assert!(fs::symlink_metadata(&link)
++            .unwrap()
++            .file_type()
++            .is_symlink());
++        assert_eq!(fs::read_to_string(&target).unwrap(), "x");
++        let _ = fs::remove_dir_all(&d);
++    }
++
++    #[test]
++    fn rename_retry_recovers_after_sharing_violation() {
++        let calls = Cell::new(0);
++        let r = rename_with_retry(
++            Path::new("a"),
++            Path::new("b"),
++            |_, _| {
++                calls.set(calls.get() + 1);
++                if calls.get() <= 2 {
++                    Err(std::io::Error::from_raw_os_error(32))
++                } else {
++                    Ok(())
++                }
++            },
++            5,
++            Duration::ZERO,
++        );
++        assert!(r.is_ok());
++        assert_eq!(calls.get(), 3);
++    }
++
++    #[test]
++    fn rename_retry_gives_up_after_retries() {
++        let calls = Cell::new(0);
++        let r = rename_with_retry(
++            Path::new("a"),
++            Path::new("b"),
++            |_, _| {
++                calls.set(calls.get() + 1);
++                Err(std::io::ErrorKind::PermissionDenied.into())
++            },
++            5,
++            Duration::ZERO,
++        );
++        assert!(r.is_err());
++        assert_eq!(calls.get(), 6);
++    }
++
++    #[test]
++    fn rename_retry_does_not_retry_other_errors() {
++        let calls = Cell::new(0);
++        let r = rename_with_retry(
++            Path::new("a"),
++            Path::new("b"),
++            |_, _| {
++                calls.set(calls.get() + 1);
++                Err(std::io::ErrorKind::NotFound.into())
++            },
++            5,
++            Duration::ZERO,
++        );
++        assert!(r.is_err());
++        assert_eq!(calls.get(), 1);
++    }
++}
+diff --git a/src-tauri/src/auth/storage.rs b/src-tauri/src/auth/storage.rs
+index fd0f12c..985b5e0 100644
+--- a/src-tauri/src/auth/storage.rs
++++ b/src-tauri/src/auth/storage.rs
+@@ -1,18 +1,20 @@
+ //! Account storage module - manages reading and writing accounts.json
+ 
+ use std::fs;
+ use std::path::PathBuf;
++use std::sync::Mutex;
+ 
+ use anyhow::{Context, Result};
+ use chrono::{DateTime, Utc};
+ 
++use super::secure_fs::{ensure_private_dir, write_private_file};
+ use crate::types::{
+     parse_chatgpt_id_token_claims, AccountsStore, AppSettings, AuthData, AuthDotJson, StoredAccount,
+ };
+ 
+ pub fn sync_active_account_tokens(store: &mut AccountsStore, auth: &AuthDotJson) -> bool {
+     let Some(active_id) = store.active_account_id.as_deref() else {
+         return false;
+     };
+     let Some(tokens) = auth.tokens.as_ref() else {
+         return false;
+@@ -117,283 +119,434 @@ pub fn load_app_settings() -> Result<AppSettings> {
+     let settings: AppSettings = serde_json::from_str(&content)
+         .with_context(|| format!("Failed to parse settings file: {}", path.display()))?;
+ 
+     Ok(settings)
+ }
+ 
+ pub fn save_app_settings(settings: &AppSettings) -> Result<()> {
+     let path = get_settings_file()?;
+ 
+     if let Some(parent) = path.parent() {
+-        fs::create_dir_all(parent)
+-            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
++        ensure_private_dir(parent)?;
+     }
+ 
+     let content = serde_json::to_string_pretty(settings).context("Failed to serialize settings")?;
+-    fs::write(&path, content)
++    write_private_file(&path, content.as_bytes())
+         .with_context(|| format!("Failed to write settings file: {}", path.display()))?;
+ 
+-    #[cfg(unix)]
+-    {
+-        use std::os::unix::fs::PermissionsExt;
+-        let perms = fs::Permissions::from_mode(0o600);
+-        fs::set_permissions(&path, perms)?;
+-    }
+-
+     Ok(())
+ }
+ 
+-/// Save the accounts store to disk
+-pub fn save_accounts(store: &AccountsStore) -> Result<()> {
++/// Serializes every load -> modify -> save cycle on accounts.json.
++/// Lock ordering: `AUTH_OPERATION_LOCK` may be held while taking this, never the
++/// reverse. Never hold it across `.await`.
++static STORE_LOCK: Mutex<()> = Mutex::new(());
++
++/// Save the accounts store to disk. Private: callers must go through
++/// `mutate_accounts` so concurrent mutations cannot lose writes.
++fn save_accounts(store: &AccountsStore) -> Result<()> {
+     let path = get_accounts_file()?;
+ 
+-    // Ensure the config directory exists
+     if let Some(parent) = path.parent() {
+-        fs::create_dir_all(parent)
+-            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
++        ensure_private_dir(parent)?;
+     }
+ 
+     let content =
+         serde_json::to_string_pretty(store).context("Failed to serialize accounts store")?;
+ 
+-    fs::write(&path, content)
++    write_private_file(&path, content.as_bytes())
+         .with_context(|| format!("Failed to write accounts file: {}", path.display()))?;
+ 
+-    // Set restrictive permissions on Unix
+-    #[cfg(unix)]
+-    {
+-        use std::os::unix::fs::PermissionsExt;
+-        let perms = fs::Permissions::from_mode(0o600);
+-        fs::set_permissions(&path, perms)?;
++    Ok(())
++}
++
++/// Atomically load, mutate and (if changed) save the accounts store.
++///
++/// The closure must not call other `mutate_accounts` users (no re-entrancy) and
++/// must not `.await`. If it returns `Err`, nothing is saved. The store is only
++/// written when its serialized form changed.
++pub fn mutate_accounts<R>(f: impl FnOnce(&mut AccountsStore) -> Result<R>) -> Result<R> {
++    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++    let mut store = load_accounts()?;
++    let snapshot = serde_json::to_vec(&store).context("Failed to serialize accounts store")?;
++    let result = f(&mut store)?;
++    let updated = serde_json::to_vec(&store).context("Failed to serialize accounts store")?;
++    if updated != snapshot {
++        save_accounts(&store)?;
+     }
++    Ok(result)
++}
+ 
+-    Ok(())
++/// Test-only: write a store directly (bypasses the lock; for single-threaded seeding).
++#[cfg(test)]
++pub(crate) fn seed_accounts_for_test(store: &AccountsStore) -> Result<()> {
++    save_accounts(store)
+ }
+ 
+ /// Add a new account to the store
+ pub fn add_account(account: StoredAccount) -> Result<StoredAccount> {
+-    let mut store = load_accounts()?;
+-
+-    let stored = add_account_to_store(&mut store, account)?;
+-    save_accounts(&store)?;
+-    Ok(stored)
++    mutate_accounts(|store| add_account_to_store(store, account))
+ }
+ 
+ fn add_account_to_store(
+     store: &mut AccountsStore,
+     account: StoredAccount,
+ ) -> Result<StoredAccount> {
+     // Check for duplicate names
+     if store.accounts.iter().any(|a| a.name == account.name) {
+         anyhow::bail!("An account with name '{}' already exists", account.name);
+     }
+ 
+     let account_clone = account.clone();
+     store.accounts.push(account);
+     Ok(account_clone)
+ }
+ 
+ /// Remove an account by ID
+ pub fn remove_account(account_id: &str) -> Result<()> {
+-    let mut store = load_accounts()?;
+-
+-    let initial_len = store.accounts.len();
+-    store.accounts.retain(|a| a.id != account_id);
++    mutate_accounts(|store| {
++        let initial_len = store.accounts.len();
++        store.accounts.retain(|a| a.id != account_id);
+ 
+-    if store.accounts.len() == initial_len {
+-        anyhow::bail!("Account not found: {account_id}");
+-    }
++        if store.accounts.len() == initial_len {
++            anyhow::bail!("Account not found: {account_id}");
++        }
+ 
+-    // If we removed the active account, clear it or set to first available
+-    if store.active_account_id.as_deref() == Some(account_id) {
+-        store.active_account_id = store.accounts.first().map(|a| a.id.clone());
+-    }
++        // If we removed the active account, clear it or set to first available
++        if store.active_account_id.as_deref() == Some(account_id) {
++            store.active_account_id = store.accounts.first().map(|a| a.id.clone());
++        }
+ 
+-    save_accounts(&store)?;
+-    Ok(())
++        Ok(())
++    })
+ }
+ 
+ /// Update the active account ID
+ pub fn set_active_account(account_id: &str) -> Result<()> {
+-    let mut store = load_accounts()?;
+-
+-    // Verify the account exists
+-    if !store.accounts.iter().any(|a| a.id == account_id) {
+-        anyhow::bail!("Account not found: {account_id}");
+-    }
++    mutate_accounts(|store| {
++        // Verify the account exists
++        if !store.accounts.iter().any(|a| a.id == account_id) {
++            anyhow::bail!("Account not found: {account_id}");
++        }
+ 
+-    store.active_account_id = Some(account_id.to_string());
+-    save_accounts(&store)?;
+-    Ok(())
++        store.active_account_id = Some(account_id.to_string());
++        Ok(())
++    })
+ }
+ 
+ /// Get an account by ID
+ pub fn get_account(account_id: &str) -> Result<Option<StoredAccount>> {
+     let store = load_accounts()?;
+     Ok(store.accounts.into_iter().find(|a| a.id == account_id))
+ }
+ 
+ /// Get the currently active account
+ pub fn get_active_account() -> Result<Option<StoredAccount>> {
+     let store = load_accounts()?;
+     let active_id = match &store.active_account_id {
+         Some(id) => id,
+         None => return Ok(None),
+     };
+     Ok(store.accounts.into_iter().find(|a| a.id == *active_id))
+ }
+ 
+ /// Update an account's last_used_at timestamp
+ pub fn touch_account(account_id: &str) -> Result<()> {
+-    let mut store = load_accounts()?;
+-
+-    if let Some(account) = store.accounts.iter_mut().find(|a| a.id == account_id) {
+-        account.last_used_at = Some(chrono::Utc::now());
+-        save_accounts(&store)?;
+-    }
+-
+-    Ok(())
++    mutate_accounts(|store| {
++        if let Some(account) = store.accounts.iter_mut().find(|a| a.id == account_id) {
++            account.last_used_at = Some(chrono::Utc::now());
++        }
++        Ok(())
++    })
+ }
+ 
+ /// Update an account's metadata (name, email, plan_type, subscription expiry)
+ pub fn update_account_metadata(
+     account_id: &str,
+     name: Option<String>,
+     email: Option<String>,
+     plan_type: Option<String>,
+     subscription_expires_at: Option<Option<DateTime<Utc>>>,
+ ) -> Result<StoredAccount> {
+-    let mut store = load_accounts()?;
+-
+-    // Check for duplicate names first (if renaming)
+-    if let Some(ref new_name) = name {
+-        if store
+-            .accounts
+-            .iter()
+-            .any(|a| a.id != account_id && a.name == *new_name)
+-        {
+-            anyhow::bail!("An account with name '{new_name}' already exists");
++    mutate_accounts(|store| {
++        // Check for duplicate names first (if renaming)
++        if let Some(ref new_name) = name {
++            if store
++                .accounts
++                .iter()
++                .any(|a| a.id != account_id && a.name == *new_name)
++            {
++                anyhow::bail!("An account with name '{new_name}' already exists");
++            }
+         }
+-    }
+ 
+-    // Now find and update the account
+-    let account = store
+-        .accounts
+-        .iter_mut()
+-        .find(|a| a.id == account_id)
+-        .context("Account not found")?;
++        // Now find and update the account
++        let account = store
++            .accounts
++            .iter_mut()
++            .find(|a| a.id == account_id)
++            .context("Account not found")?;
+ 
+-    let mut changed = false;
++        let mut changed = false;
+ 
+-    if let Some(new_name) = name {
+-        if account.name != new_name {
+-            account.name = new_name;
+-            changed = true;
++        if let Some(new_name) = name {
++            if account.name != new_name {
++                account.name = new_name;
++                changed = true;
++            }
+         }
+-    }
+ 
+-    if let Some(new_email) = email {
+-        if account.email.as_ref() != Some(&new_email) {
+-            account.email = Some(new_email);
+-            changed = true;
++        if let Some(new_email) = email {
++            if account.email.as_ref() != Some(&new_email) {
++                account.email = Some(new_email);
++                changed = true;
++            }
+         }
+-    }
+ 
+-    if let Some(new_plan_type) = plan_type {
+-        if account.plan_type.as_ref() != Some(&new_plan_type) {
+-            account.plan_type = Some(new_plan_type);
+-            changed = true;
++        if let Some(new_plan_type) = plan_type {
++            if account.plan_type.as_ref() != Some(&new_plan_type) {
++                account.plan_type = Some(new_plan_type);
++                changed = true;
++            }
+         }
+-    }
+ 
+-    if let Some(subscription_expires_at) = subscription_expires_at {
+-        if account.subscription_expires_at != subscription_expires_at {
+-            account.subscription_expires_at = subscription_expires_at;
+-            changed = true;
++        if let Some(subscription_expires_at) = subscription_expires_at {
++            if account.subscription_expires_at != subscription_expires_at {
++                account.subscription_expires_at = subscription_expires_at;
++                changed = true;
++            }
+         }
+-    }
+ 
+-    let updated = account.clone();
+-    if changed {
+-        save_accounts(&store)?;
+-        println!("[Account] Saved updated metadata for: {}", updated.name);
+-    }
+-    Ok(updated)
++        let updated = account.clone();
++        if changed {
++            println!("[Account] Saved updated metadata for: {}", updated.name);
++        }
++        Ok(updated)
++    })
+ }
+ 
+ /// Update ChatGPT OAuth tokens for an account and return the updated account.
+ pub fn update_account_chatgpt_tokens(
+     account_id: &str,
+     id_token: String,
+     access_token: String,
+     refresh_token: String,
+     chatgpt_account_id: Option<String>,
+     email: Option<String>,
+     plan_type: Option<String>,
+     subscription_expires_at: Option<DateTime<Utc>>,
+ ) -> Result<StoredAccount> {
+-    let mut store = load_accounts()?;
+-
+-    let account = store
+-        .accounts
+-        .iter_mut()
+-        .find(|a| a.id == account_id)
+-        .context("Account not found")?;
+-
+-    match &mut account.auth_data {
+-        AuthData::ChatGPT {
+-            id_token: stored_id_token,
+-            access_token: stored_access_token,
+-            refresh_token: stored_refresh_token,
+-            account_id: stored_account_id,
+-        } => {
+-            *stored_id_token = id_token;
+-            *stored_access_token = access_token;
+-            *stored_refresh_token = refresh_token;
+-            if let Some(new_account_id) = chatgpt_account_id {
+-                *stored_account_id = Some(new_account_id);
++    mutate_accounts(|store| {
++        let account = store
++            .accounts
++            .iter_mut()
++            .find(|a| a.id == account_id)
++            .context("Account not found")?;
++
++        match &mut account.auth_data {
++            AuthData::ChatGPT {
++                id_token: stored_id_token,
++                access_token: stored_access_token,
++                refresh_token: stored_refresh_token,
++                account_id: stored_account_id,
++            } => {
++                *stored_id_token = id_token;
++                *stored_access_token = access_token;
++                *stored_refresh_token = refresh_token;
++                if let Some(new_account_id) = chatgpt_account_id {
++                    *stored_account_id = Some(new_account_id);
++                }
++            }
++            AuthData::ApiKey { .. } => {
++                anyhow::bail!("Cannot update OAuth tokens for an API key account");
+             }
+         }
+-        AuthData::ApiKey { .. } => {
+-            anyhow::bail!("Cannot update OAuth tokens for an API key account");
+-        }
+-    }
+ 
+-    if let Some(new_email) = email {
+-        account.email = Some(new_email);
+-    }
++        if let Some(new_email) = email {
++            account.email = Some(new_email);
++        }
+ 
+-    if let Some(new_plan_type) = plan_type {
+-        account.plan_type = Some(new_plan_type);
+-    }
++        if let Some(new_plan_type) = plan_type {
++            account.plan_type = Some(new_plan_type);
++        }
+ 
+-    if let Some(subscription_expires_at) = subscription_expires_at {
+-        account.subscription_expires_at = Some(subscription_expires_at);
+-    }
++        if let Some(subscription_expires_at) = subscription_expires_at {
++            account.subscription_expires_at = Some(subscription_expires_at);
++        }
+ 
+-    let updated = account.clone();
+-    save_accounts(&store)?;
+-    Ok(updated)
++        Ok(account.clone())
++    })
+ }
+ 
+ /// Get the list of masked account IDs
+ pub fn get_masked_account_ids() -> Result<Vec<String>> {
+     let store = load_accounts()?;
+     Ok(store.masked_account_ids.clone())
+ }
+ 
+ /// Set the list of masked account IDs
+ pub fn set_masked_account_ids(ids: Vec<String>) -> Result<()> {
+-    let mut store = load_accounts()?;
+-    store.masked_account_ids = ids;
+-    save_accounts(&store)?;
+-    Ok(())
++    mutate_accounts(|store| {
++        store.masked_account_ids = ids;
++        Ok(())
++    })
++}
++
++#[cfg(test)]
++mod mutation_tests {
++    use super::*;
++    use crate::auth::test_support::TestHome;
++    use std::sync::mpsc;
++    use std::time::Duration;
++
++    fn chatgpt(name: &str) -> StoredAccount {
++        StoredAccount::new_chatgpt(
++            name.into(),
++            None,
++            None,
++            None,
++            format!("id-{name}"),
++            format!("access-{name}"),
++            format!("refresh-{name}"),
++            Some(format!("workspace-{name}")),
++        )
++    }
++
++    fn seeded(n: usize) -> (TestHome, Vec<String>) {
++        let home = TestHome::new();
++        let accounts: Vec<StoredAccount> = (0..n).map(|i| chatgpt(&format!("acct{i}"))).collect();
++        let ids = accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
++        seed_accounts_for_test(&AccountsStore {
++            active_account_id: ids.first().cloned(),
++            accounts,
++            ..AccountsStore::default()
++        })
++        .unwrap();
++        (home, ids)
++    }
++
++    #[test]
++    fn concurrent_mutations_do_not_lose_writes() {
++        let home = TestHome::new();
++        seed_accounts_for_test(&AccountsStore::default()).unwrap();
++        let handles: Vec<_> = (0..16)
++            .map(|i| {
++                let shared = home.share();
++                std::thread::spawn(move || {
++                    let _guard = shared.install();
++                    add_account(chatgpt(&format!("t{i}"))).unwrap();
++                })
++            })
++            .collect();
++        for h in handles {
++            h.join().unwrap();
++        }
++        assert_eq!(load_accounts().unwrap().accounts.len(), 16);
++    }
++
++    #[test]
++    fn mutate_error_leaves_store_unchanged() {
++        let (_home, _) = seeded(1);
++        let res: Result<()> = mutate_accounts(|s| {
++            s.accounts.clear();
++            anyhow::bail!("x")
++        });
++        assert!(res.is_err());
++        assert_eq!(load_accounts().unwrap().accounts.len(), 1);
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn mutate_without_change_skips_write() {
++        let (_home, _) = seeded(1);
++        let path = get_accounts_file().unwrap();
++        let before = fs::metadata(&path).unwrap().modified().unwrap();
++        std::thread::sleep(Duration::from_millis(10));
++        mutate_accounts(|_| Ok(())).unwrap();
++        let after = fs::metadata(&path).unwrap().modified().unwrap();
++        assert_eq!(before, after);
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn save_tightens_existing_dir_and_file() {
++        use std::os::unix::fs::PermissionsExt;
++        let home = TestHome::new();
++        let dir = get_config_dir().unwrap();
++        fs::create_dir_all(&dir).unwrap();
++        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
++        let file = dir.join("accounts.json");
++        fs::write(
++            &file,
++            serde_json::to_vec(&AccountsStore::default()).unwrap(),
++        )
++        .unwrap();
++        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
++
++        add_account(chatgpt("a")).unwrap();
++
++        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
++        assert_eq!(mode(&dir), 0o700);
++        assert_eq!(mode(&file), 0o600);
++        drop(home);
++    }
++
++    #[test]
++    fn every_converted_mutator_runs_without_deadlock() {
++        let home = TestHome::new();
++        let shared = home.share();
++        let (tx, rx) = mpsc::channel();
++        std::thread::spawn(move || {
++            let _guard = shared.install();
++            let accounts = vec![chatgpt("one"), chatgpt("two")];
++            let (one, two) = (accounts[0].id.clone(), accounts[1].id.clone());
++            seed_accounts_for_test(&AccountsStore {
++                active_account_id: Some(one.clone()),
++                accounts: accounts.clone(),
++                ..AccountsStore::default()
++            })
++            .unwrap();
++            crate::auth::switch_to_account(&accounts[0]).unwrap();
++
++            add_account(chatgpt("three")).unwrap();
++            set_active_account(&two).unwrap();
++            set_active_account(&one).unwrap();
++            touch_account(&one).unwrap();
++            update_account_metadata(&one, Some("renamed".into()), None, None, None).unwrap();
++            update_account_chatgpt_tokens(
++                &two,
++                "i".into(),
++                "a".into(),
++                "r".into(),
++                None,
++                None,
++                None,
++                None,
++            )
++            .unwrap();
++            set_masked_account_ids(vec![two.clone()]).unwrap();
++            crate::auth::token_refresh::load_account_reconciling_live_auth(&one).unwrap();
++            mutate_accounts(|s| {
++                let (m, _) = crate::commands::account::merge_accounts_store(
++                    std::mem::take(s),
++                    AccountsStore::default(),
++                );
++                *s = m;
++                Ok(())
++            })
++            .unwrap();
++            remove_account(&two).unwrap();
++            tx.send(()).unwrap();
++        });
++        rx.recv_timeout(Duration::from_secs(10))
++            .expect("deadlock: a converted mutator did not return");
++    }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::{add_account_to_store, sync_active_account_tokens};
+     use crate::types::{AccountsStore, AuthData, AuthDotJson, StoredAccount, TokenData};
+     use base64::Engine;
+ 
+     fn account(name: &str, account_id: &str, suffix: &str) -> StoredAccount {
+         StoredAccount::new_chatgpt(
+diff --git a/src-tauri/src/auth/switcher.rs b/src-tauri/src/auth/switcher.rs
+index 3b4cc88..8dd37f4 100644
+--- a/src-tauri/src/auth/switcher.rs
++++ b/src-tauri/src/auth/switcher.rs
+@@ -1,18 +1,19 @@
+ //! Account switching logic - writes credentials to ~/.codex/auth.json
+ 
+ use std::fs;
+ use std::path::PathBuf;
+ 
+ use anyhow::{Context, Result};
+ use chrono::Utc;
+ 
++use super::secure_fs::write_private_file;
+ use crate::types::{
+     parse_chatgpt_id_token_claims, AuthData, AuthDotJson, StoredAccount, TokenData,
+ };
+ 
+ /// Get the official Codex home directory
+ pub fn get_codex_home() -> Result<PathBuf> {
+     #[cfg(test)]
+     {
+         Ok(super::test_support::home_dir()?.join(".codex"))
+     }
+@@ -31,41 +32,30 @@ pub fn get_codex_home() -> Result<PathBuf> {
+ 
+ /// Get the path to the official auth.json file
+ pub fn get_codex_auth_file() -> Result<PathBuf> {
+     Ok(get_codex_home()?.join("auth.json"))
+ }
+ 
+ /// Switch to a specific account by writing its credentials to ~/.codex/auth.json
+ pub fn switch_to_account(account: &StoredAccount) -> Result<()> {
+     let codex_home = get_codex_home()?;
+ 
+-    // Ensure the codex home directory exists
+-    fs::create_dir_all(&codex_home)
+-        .with_context(|| format!("Failed to create codex home: {}", codex_home.display()))?;
+-
+     let auth_json = create_auth_json(account)?;
+ 
+     let auth_path = codex_home.join("auth.json");
+     let content =
+         serde_json::to_string_pretty(&auth_json).context("Failed to serialize auth.json")?;
+ 
+-    fs::write(&auth_path, content)
++    // Creates ~/.codex if missing; never chmods it (Codex CLI owns that directory).
++    write_private_file(&auth_path, content.as_bytes())
+         .with_context(|| format!("Failed to write auth.json: {}", auth_path.display()))?;
+ 
+-    // Set restrictive permissions on Unix
+-    #[cfg(unix)]
+-    {
+-        use std::os::unix::fs::PermissionsExt;
+-        let perms = fs::Permissions::from_mode(0o600);
+-        fs::set_permissions(&auth_path, perms)?;
+-    }
+-
+     Ok(())
+ }
+ 
+ /// Create an AuthDotJson structure from a StoredAccount
+ fn create_auth_json(account: &StoredAccount) -> Result<AuthDotJson> {
+     match &account.auth_data {
+         AuthData::ApiKey { key } => Ok(AuthDotJson {
+             openai_api_key: Some(key.clone()),
+             tokens: None,
+             last_refresh: None,
+diff --git a/src-tauri/src/auth/test_support.rs b/src-tauri/src/auth/test_support.rs
+index 6de8352..772bd83 100644
+--- a/src-tauri/src/auth/test_support.rs
++++ b/src-tauri/src/auth/test_support.rs
+@@ -21,19 +21,48 @@ pub(crate) struct TestHome {
+ 
+ impl TestHome {
+     pub(crate) fn new() -> Self {
+         assert!(home_dir().is_err(), "test homes must not be nested");
+         let root =
+             std::env::temp_dir().join(format!("codex-switcher-test-{}", uuid::Uuid::new_v4()));
+         fs::create_dir(&root).unwrap();
+         TEST_HOME.with(|home| *home.borrow_mut() = Some(root.clone()));
+         Self { root }
+     }
++
++    /// Handle that lets another thread use this same fake home.
++    pub(crate) fn share(&self) -> SharedTestHome {
++        SharedTestHome {
++            root: self.root.clone(),
++        }
++    }
++}
++
++/// Send-able handle to a `TestHome` root; install it on a worker thread.
++pub(crate) struct SharedTestHome {
++    root: PathBuf,
++}
++
++impl SharedTestHome {
++    pub(crate) fn install(&self) -> SharedGuard {
++        assert!(home_dir().is_err(), "thread already has a test home");
++        TEST_HOME.with(|home| *home.borrow_mut() = Some(self.root.clone()));
++        SharedGuard
++    }
++}
++
++/// Clears the thread-local home on drop; never deletes anything.
++pub(crate) struct SharedGuard;
++
++impl Drop for SharedGuard {
++    fn drop(&mut self) {
++        TEST_HOME.with(|home| *home.borrow_mut() = None);
++    }
+ }
+ 
+ impl Drop for TestHome {
+     fn drop(&mut self) {
+         TEST_HOME.with(|home| *home.borrow_mut() = None);
+         // Only remove the unique temporary directory created by this fixture.
+         let _ = fs::remove_dir_all(&self.root);
+     }
+ }
+diff --git a/src-tauri/src/auth/token_refresh.rs b/src-tauri/src/auth/token_refresh.rs
+index 7b37b66..824ebfb 100644
+--- a/src-tauri/src/auth/token_refresh.rs
++++ b/src-tauri/src/auth/token_refresh.rs
+@@ -1,20 +1,20 @@
+ //! ChatGPT OAuth token refresh helpers
+ 
+ use anyhow::{Context, Result};
+ use base64::Engine;
+ use chrono::Utc;
+ use tokio::time::{sleep, Duration};
+ 
+ use super::{
+-    load_accounts, read_current_auth, save_accounts, switch_to_account, sync_active_account_tokens,
+-    update_account_chatgpt_tokens, AUTH_OPERATION_LOCK,
++    load_accounts, mutate_accounts, read_current_auth, switch_to_account,
++    sync_active_account_tokens, update_account_chatgpt_tokens, AUTH_OPERATION_LOCK,
+ };
+ use crate::types::{
+     parse_chatgpt_id_token_claims, AccountsStore, AuthData, AuthDotJson, StoredAccount,
+ };
+ 
+ const DEFAULT_ISSUER: &str = "https://auth.openai.com";
+ const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+ const EXPIRY_SKEW_SECONDS: i64 = 60;
+ 
+ #[derive(Debug, serde::Deserialize)]
+@@ -149,38 +149,41 @@ fn reconcile_active_account_from_auth(
+     account_id: &str,
+     auth: &AuthDotJson,
+ ) -> bool {
+     if store.active_account_id.as_deref() != Some(account_id) {
+         return false;
+     }
+ 
+     sync_active_account_tokens(store, auth)
+ }
+ 
+-fn load_account_reconciling_live_auth(account_id: &str) -> Result<(StoredAccount, bool)> {
+-    let mut store = load_accounts()?;
+-    let is_active = store.active_account_id.as_deref() == Some(account_id);
+-
+-    if is_active {
+-        if let Some(auth) = read_current_auth()? {
+-            if reconcile_active_account_from_auth(&mut store, account_id, &auth) {
+-                save_accounts(&store)?;
++pub(crate) fn load_account_reconciling_live_auth(
++    account_id: &str,
++) -> Result<(StoredAccount, bool)> {
++    mutate_accounts(|store| {
++        let is_active = store.active_account_id.as_deref() == Some(account_id);
++
++        if is_active {
++            // Sync file I/O only; no `.await` inside the store lock.
++            if let Some(auth) = read_current_auth()? {
++                reconcile_active_account_from_auth(store, account_id, &auth);
+             }
+         }
+-    }
+ 
+-    let account = store
+-        .accounts
+-        .into_iter()
+-        .find(|stored| stored.id == account_id)
+-        .context("Account not found")?;
+-    Ok((account, is_active))
++        let account = store
++            .accounts
++            .iter()
++            .find(|stored| stored.id == account_id)
++            .context("Account not found")?
++            .clone();
++        Ok((account, is_active))
++    })
+ }
+ 
+ /// Build a new ChatGPT account from a refresh token.
+ /// This is used by slim import to recreate full credentials.
+ pub async fn create_chatgpt_account_from_refresh_token(
+     account_name: String,
+     refresh_token: String,
+ ) -> Result<StoredAccount> {
+     if refresh_token.trim().is_empty() {
+         anyhow::bail!("Missing refresh token for account {account_name}");
+@@ -280,21 +283,21 @@ fn parse_jwt_exp(token: &str) -> Option<i64> {
+     }
+ 
+     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+         .decode(parts[1])
+         .ok()?;
+     let json: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+     json.get("exp").and_then(|v| v.as_i64())
+ }
+ 
+ async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<RefreshTokenResponse> {
+-    let client = reqwest::Client::new();
++    let client = crate::api::http::http_client();
+     let body = format!(
+         "grant_type=refresh_token&refresh_token={}&client_id={}",
+         urlencoding::encode(refresh_token),
+         urlencoding::encode(CLIENT_ID),
+     );
+ 
+     let mut last_send_error = None;
+     let mut response = None;
+ 
+     for attempt in 1..=3u8 {
+diff --git a/src-tauri/src/commands/account.rs b/src-tauri/src/commands/account.rs
+index e914ab4..6b1feee 100644
+--- a/src-tauri/src/commands/account.rs
++++ b/src-tauri/src/commands/account.rs
+@@ -1,16 +1,16 @@
+ //! Account management Tauri commands
+ 
+ use crate::auth::{
+     add_account, create_chatgpt_account_from_refresh_token, ensure_chatgpt_tokens_fresh_locked,
+     get_active_account, import_from_auth_json, import_from_auth_json_contents, load_accounts,
+-    read_current_auth, remove_account, save_accounts, set_active_account, switch_to_account,
++    mutate_accounts, read_current_auth, remove_account, set_active_account, switch_to_account,
+     sync_active_account_tokens, touch_account, AUTH_OPERATION_LOCK,
+ };
+ use crate::types::{AccountInfo, AccountsStore, AuthData, ImportAccountsSummary, StoredAccount};
+ 
+ use super::process::ensure_codex_not_running;
+ 
+ use anyhow::Context;
+ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+ use chacha20poly1305::{
+     aead::{Aead, KeyInit},
+@@ -133,43 +133,49 @@ pub async fn add_account_from_auth_json_text(
+ }
+ 
+ /// Switch to a different account
+ #[tauri::command]
+ pub async fn switch_account(account_id: String) -> Result<(), String> {
+     switch_account_by_id(&account_id).await
+ }
+ 
+ pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
+     let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
+-    let mut store = load_accounts().map_err(|e| e.to_string())?;
++    let store = load_accounts().map_err(|e| e.to_string())?;
+ 
+     let target_index = store
+         .accounts
+         .iter()
+         .position(|account| account.id == account_id)
+         .ok_or_else(|| format!("Account not found: {account_id}"))?;
+ 
+     if store.active_account_id.as_deref() == Some(account_id) {
+         return Ok(());
+     }
+ 
+     ensure_codex_not_running()?;
+ 
+     // ChatGPT rotates single-use refresh tokens. Preserve the latest token
+     // before replacing auth.json, otherwise switching back restores a stale one.
++    let mut target = store.accounts[target_index].clone();
+     if let Some(auth) = read_current_auth().map_err(|e| e.to_string())? {
+-        if sync_active_account_tokens(&mut store, &auth) {
+-            save_accounts(&store).map_err(|e| e.to_string())?;
++        let refreshed_target = mutate_accounts(|store| {
++            sync_active_account_tokens(store, &auth);
++            Ok(store.accounts.iter().find(|a| a.id == account_id).cloned())
++        })
++        .map_err(|e| e.to_string())?;
++        if let Some(refreshed_target) = refreshed_target {
++            target = refreshed_target;
+         }
+     }
+ 
+-    let account = ensure_chatgpt_tokens_fresh_locked(&store.accounts[target_index])
++    let account = ensure_chatgpt_tokens_fresh_locked(&target)
+         .await
+         .map_err(|e| e.to_string())?;
+ 
+     // Write to ~/.codex/auth.json
+     switch_to_account(&account).map_err(|e| e.to_string())?;
+ 
+     // Update the active account in our store
+     set_active_account(account_id).map_err(|e| e.to_string())?;
+ 
+     // Update last_used_at
+@@ -232,22 +238,28 @@ pub async fn import_accounts_slim_text(payload: String) -> Result<ImportAccounts
+ 
+     let imported = build_store_from_slim_payload(slim_payload, &existing_names)
+         .await
+         .map_err(|e| {
+             format!(
+                 "{e:#}\nHint: Slim import needs network access to refresh ChatGPT tokens. You can use Full encrypted file import when offline."
+             )
+         })?;
+     validate_imported_store(&imported).map_err(|e| format!("{e:#}"))?;
+ 
+-    let (merged, summary) = merge_accounts_store(current, imported);
+-    save_accounts(&merged).map_err(|e| e.to_string())?;
++    // `existing_names` came from a pre-network snapshot; the merge re-checks
++    // duplicates against the fresh store under the lock, so that is safe.
++    let summary = mutate_accounts(|current| {
++        let (merged, summary) = merge_accounts_store(std::mem::take(current), imported);
++        *current = merged;
++        Ok(summary)
++    })
++    .map_err(|e| e.to_string())?;
+     Ok(ImportAccountsSummary {
+         total_in_payload,
+         imported_count: summary.imported_count,
+         skipped_count: total_in_payload.saturating_sub(summary.imported_count),
+     })
+ }
+ 
+ /// Export full account config as an encrypted file.
+ #[tauri::command]
+ pub async fn export_accounts_full_encrypted_file(path: String) -> Result<(), String> {
+@@ -267,38 +279,42 @@ pub async fn export_accounts_full_encrypted_bytes() -> Result<Vec<u8>, String> {
+ /// Import full account config from an encrypted file, skipping existing accounts.
+ #[tauri::command]
+ pub async fn import_accounts_full_encrypted_file(
+     path: String,
+ ) -> Result<ImportAccountsSummary, String> {
+     let encrypted = read_encrypted_file(&path).map_err(|e| e.to_string())?;
+     let imported = decode_full_encrypted_store(&encrypted, FULL_PRESET_PASSPHRASE)
+         .map_err(|e| e.to_string())?;
+     validate_imported_store(&imported).map_err(|e| e.to_string())?;
+ 
+-    let current = load_accounts().map_err(|e| e.to_string())?;
+-    let (merged, summary) = merge_accounts_store(current, imported);
+-    save_accounts(&merged).map_err(|e| e.to_string())?;
+-    Ok(summary)
++    mutate_accounts(|current| {
++        let (merged, summary) = merge_accounts_store(std::mem::take(current), imported);
++        *current = merged;
++        Ok(summary)
++    })
++    .map_err(|e| e.to_string())
+ }
+ 
+ /// Import full account config from encrypted bytes uploaded through the browser UI.
+ pub async fn import_accounts_full_encrypted_bytes(
+     bytes: Vec<u8>,
+ ) -> Result<ImportAccountsSummary, String> {
+     let imported =
+         decode_full_encrypted_store(&bytes, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())?;
+     validate_imported_store(&imported).map_err(|e| e.to_string())?;
+ 
+-    let current = load_accounts().map_err(|e| e.to_string())?;
+-    let (merged, summary) = merge_accounts_store(current, imported);
+-    save_accounts(&merged).map_err(|e| e.to_string())?;
+-    Ok(summary)
++    mutate_accounts(|current| {
++        let (merged, summary) = merge_accounts_store(std::mem::take(current), imported);
++        *current = merged;
++        Ok(summary)
++    })
++    .map_err(|e| e.to_string())
+ }
+ 
+ /// Find all running Antigravity codex assistant processes
+ fn find_antigravity_processes() -> anyhow::Result<Vec<u32>> {
+     let mut pids = Vec::new();
+ 
+     #[cfg(unix)]
+     {
+         // Use ps with custom format to get the pid and full command line
+         let output = std::process::Command::new("ps")
+@@ -648,30 +664,22 @@ fn decompress_bytes_with_limit(input: &[u8], max_bytes: u64) -> anyhow::Result<V
+     limited.read_to_end(&mut decompressed)?;
+ 
+     if decompressed.len() as u64 > max_bytes {
+         anyhow::bail!("Import data is too large");
+     }
+ 
+     Ok(decompressed)
+ }
+ 
+ fn write_encrypted_file(path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+-    fs::write(path, bytes).with_context(|| format!("Failed to write file: {path}"))?;
+-
+-    #[cfg(unix)]
+-    {
+-        use std::os::unix::fs::PermissionsExt;
+-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+-            .with_context(|| format!("Failed to set file permissions: {path}"))?;
+-    }
+-
+-    Ok(())
++    crate::auth::secure_fs::write_private_file(std::path::Path::new(path), bytes)
++        .with_context(|| format!("Failed to write file: {path}"))
+ }
+ 
+ fn read_encrypted_file(path: &str) -> anyhow::Result<Vec<u8>> {
+     let metadata =
+         fs::metadata(path).with_context(|| format!("Failed to read file metadata: {path}"))?;
+     if metadata.len() > MAX_IMPORT_FILE_BYTES {
+         anyhow::bail!("Encrypted file is too large");
+     }
+ 
+     fs::read(path).with_context(|| format!("Failed to read file: {path}"))
+@@ -698,21 +706,21 @@ fn validate_imported_store(store: &AccountsStore) -> anyhow::Result<()> {
+ 
+     if let Some(active_id) = &store.active_account_id {
+         if !ids.contains(active_id) {
+             anyhow::bail!("Import references a missing active account: {active_id}");
+         }
+     }
+ 
+     Ok(())
+ }
+ 
+-fn merge_accounts_store(
++pub(crate) fn merge_accounts_store(
+     mut current: AccountsStore,
+     imported: AccountsStore,
+ ) -> (AccountsStore, ImportAccountsSummary) {
+     let imported_version = imported.version;
+     let imported_active_id = imported.active_account_id;
+     let total_in_payload = imported.accounts.len();
+     let mut imported_count = 0usize;
+     let mut existing_ids: HashSet<String> = current.accounts.iter().map(|a| a.id.clone()).collect();
+     let mut existing_names: HashSet<String> =
+         current.accounts.iter().map(|a| a.name.clone()).collect();
+diff --git a/src-tauri/src/commands/account_stats.rs b/src-tauri/src/commands/account_stats.rs
+index 0bb1273..d6ccf77 100644
+--- a/src-tauri/src/commands/account_stats.rs
++++ b/src-tauri/src/commands/account_stats.rs
+@@ -212,21 +212,21 @@ async fn fetch_profile_usage(account: &StoredAccount) -> anyhow::Result<AccountU
+         let refreshed_account = refresh_chatgpt_tokens(&fresh_account).await?;
+         response = send_profile_usage_request(&refreshed_account).await?;
+         return parse_profile_usage_with_reset_credits(&refreshed_account, response).await;
+     }
+ 
+     parse_profile_usage_with_reset_credits(&fresh_account, response).await
+ }
+ 
+ async fn send_profile_usage_request(account: &StoredAccount) -> anyhow::Result<reqwest::Response> {
+     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(account)?;
+-    let client = reqwest::Client::new();
++    let client = crate::api::http::http_client();
+ 
+     Ok(client
+         .get(CHATGPT_PROFILE_USAGE_URL)
+         .headers(build_chatgpt_headers(access_token, chatgpt_account_id)?)
+         .send()
+         .await?)
+ }
+ 
+ async fn parse_profile_usage_with_reset_credits(
+     account: &StoredAccount,
+@@ -252,21 +252,21 @@ async fn parse_profile_usage_response(
+             &format!("Usage stats request failed: {status}"),
+         ));
+     }
+ 
+     let payload: ProfileUsageResponse = response.json().await?;
+     Ok(map_profile_usage(account_id, payload))
+ }
+ 
+ async fn fetch_reset_credits(account: &StoredAccount) -> anyhow::Result<AccountResetCredits> {
+     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(account)?;
+-    let client = reqwest::Client::new();
++    let client = crate::api::http::http_client();
+     let response = client
+         .get(CHATGPT_RESET_CREDITS_URL)
+         .headers(build_reset_credits_headers(
+             access_token,
+             chatgpt_account_id,
+         )?)
+         .send()
+         .await?;
+ 
+     let status = response.status();
+diff --git a/src-tauri/src/commands/oauth_tests.rs b/src-tauri/src/commands/oauth_tests.rs
+index fa9b951..3dcb8f4 100644
+--- a/src-tauri/src/commands/oauth_tests.rs
++++ b/src-tauri/src/commands/oauth_tests.rs
+@@ -1,13 +1,14 @@
+ use super::*;
+ use crate::auth::test_support::TestHome;
+-use crate::auth::{get_accounts_file, get_codex_auth_file, save_accounts, switch_to_account};
++use crate::auth::storage::seed_accounts_for_test;
++use crate::auth::{get_accounts_file, get_codex_auth_file, switch_to_account};
+ use crate::types::{AccountsStore, AuthData, StoredAccount};
+ use std::fs;
+ 
+ // PENDING_OAUTH is process-wide; each test keeps its filesystem on its own thread.
+ static OAUTH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+ 
+ fn account(name: &str) -> StoredAccount {
+     StoredAccount::new_chatgpt(
+         name.into(),
+         None,
+@@ -28,21 +29,21 @@ fn complete_with(result: anyhow::Result<OAuthLoginResult>) {
+         cancelled: Arc::new(AtomicBool::new(false)),
+     });
+ }
+ 
+ #[tokio::test(flavor = "current_thread")]
+ async fn adding_oauth_account_preserves_active_account_and_live_auth() {
+     let _lock = OAUTH_TEST_LOCK.lock().await;
+     let _home = TestHome::new();
+     let mut active = account("A");
+     active.last_used_at = Some("2026-01-01T00:00:00Z".parse().unwrap());
+-    save_accounts(&AccountsStore {
++    seed_accounts_for_test(&AccountsStore {
+         accounts: vec![active.clone()],
+         active_account_id: Some(active.id.clone()),
+         ..AccountsStore::default()
+     })
+     .unwrap();
+ 
+     // The live session may contain newer tokens than the saved account snapshot.
+     let mut live = active.clone();
+     if let AuthData::ChatGPT {
+         access_token,
+@@ -89,21 +90,21 @@ async fn adding_first_oauth_account_does_not_activate_or_create_auth() {
+     assert_eq!(store.accounts.len(), 1);
+     assert_eq!(store.accounts[0].id, added.id);
+     assert!(!added.is_active);
+     assert!(store.accounts[0].last_used_at.is_none());
+ }
+ 
+ #[tokio::test(flavor = "current_thread")]
+ async fn adding_oauth_account_preserves_no_active_account_and_external_auth() {
+     let _lock = OAUTH_TEST_LOCK.lock().await;
+     let _home = TestHome::new();
+-    save_accounts(&AccountsStore {
++    seed_accounts_for_test(&AccountsStore {
+         accounts: vec![account("saved")],
+         ..AccountsStore::default()
+     })
+     .unwrap();
+     switch_to_account(&account("external")).unwrap();
+     let auth_path = get_codex_auth_file().unwrap();
+     let auth_before = fs::read(&auth_path).unwrap();
+     complete_with(Ok(OAuthLoginResult {
+         account: account("new"),
+     }));
+@@ -115,21 +116,21 @@ async fn adding_oauth_account_preserves_no_active_account_and_external_auth() {
+     assert_eq!(store.accounts.len(), 2);
+     assert!(!added.is_active);
+     assert!(store.accounts[1].last_used_at.is_none());
+ }
+ 
+ #[tokio::test(flavor = "current_thread")]
+ async fn duplicate_or_failed_oauth_login_leaves_storage_and_auth_unchanged() {
+     let _lock = OAUTH_TEST_LOCK.lock().await;
+     let _home = TestHome::new();
+     let active = account("A");
+-    save_accounts(&AccountsStore {
++    seed_accounts_for_test(&AccountsStore {
+         accounts: vec![active.clone()],
+         active_account_id: Some(active.id.clone()),
+         ..AccountsStore::default()
+     })
+     .unwrap();
+     switch_to_account(&active).unwrap();
+     let store_path = get_accounts_file().unwrap();
+     let auth_path = get_codex_auth_file().unwrap();
+     let store_before = fs::read(&store_path).unwrap();
+     let auth_before = fs::read(&auth_path).unwrap();

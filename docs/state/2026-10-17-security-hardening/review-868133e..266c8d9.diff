@@ -1,0 +1,474 @@
+# Review package: 868133e..HEAD
+
+## Commits
+266c8d9 docs: document LAN token auth and backup passphrases
+05aa7c9 ci: pin actions, block workflow script injection, enforce pnpm build policy
+83a95b6 fix: enable strict webview CSP and launch Windows shortcuts without cmd.exe
+
+## Files changed
+ .github/dependabot.yml                        |  6 ++++
+ .github/workflows/build.yml                   | 41 ++++++++++++++++++---------
+ .github/workflows/linux-startup-tests.yml     |  6 ++--
+ .github/workflows/pull-request-validation.yml | 16 +++++------
+ .github/workflows/updater-tests.yml           |  4 +--
+ README.md                                     | 25 ++++++++++++++--
+ package.json                                  |  1 +
+ src-tauri/src/commands/process.rs             | 17 ++++++++---
+ src-tauri/tauri.conf.json                     |  4 ++-
+ 9 files changed, 85 insertions(+), 35 deletions(-)
+
+## Diff
+diff --git a/.github/dependabot.yml b/.github/dependabot.yml
+new file mode 100644
+index 0000000..5ace460
+--- /dev/null
++++ b/.github/dependabot.yml
+@@ -0,0 +1,6 @@
++version: 2
++updates:
++  - package-ecosystem: "github-actions"
++    directory: "/"
++    schedule:
++      interval: "weekly"
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index c49a4f6..b975d1e 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -8,20 +8,22 @@ on:
+     inputs:
+       version:
+         description: 'Version tag (e.g., v1.0.0)'
+         required: true
+         type: string
+       release_note:
+         description: 'Short release note shown in the update prompt'
+         required: true
+         type: string
+ 
++permissions: {}
++
+ jobs:
+   publish:
+     permissions:
+       contents: write
+     strategy:
+       fail-fast: false
+       matrix:
+         include:
+           - platform: macos-latest
+             target: aarch64-apple-darwin
+@@ -33,80 +35,91 @@ jobs:
+             target: x86_64-unknown-linux-gnu
+             name: linux-x64
+           - platform: windows-latest
+             target: x86_64-pc-windows-msvc
+             name: windows-x64
+ 
+     runs-on: ${{ matrix.platform }}
+ 
+     steps:
+       - name: Checkout
+-        uses: actions/checkout@v4
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+         with:
+           fetch-depth: 0
++          # tauri-action authenticates with GITHUB_TOKEN from env, not git credentials.
++          persist-credentials: false
+ 
+       - name: Setup Node.js
+-        uses: actions/setup-node@v4
++        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+         with:
+           node-version: 20
+ 
+       - name: Setup pnpm
+-        uses: pnpm/action-setup@v4
+-        with:
+-          version: 9
++        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+ 
+       - name: Install Rust
+-        uses: dtolnay/rust-toolchain@stable
++        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+         with:
+           targets: ${{ matrix.target }}
+ 
+       - name: Install dependencies (Ubuntu)
+         if: matrix.platform == 'ubuntu-22.04'
+         run: |
+           sudo apt-get update
+           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+ 
+       - name: Install frontend dependencies
+-        run: pnpm install
++        run: pnpm install --frozen-lockfile
+ 
+       - name: Determine tag
+         id: tag
+         shell: bash
++        env:
++          INPUT_VERSION: ${{ inputs.version }}
++          REF_NAME: ${{ github.ref_name }}
++          EVENT_NAME: ${{ github.event_name }}
+         run: |
+-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+-            echo "tag=${{ inputs.version }}" >> $GITHUB_OUTPUT
++          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
++            tag="$INPUT_VERSION"
+           else
+-            echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
++            tag="$REF_NAME"
+           fi
++          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || { echo "::error::invalid version tag"; exit 1; }
++          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+ 
+       - name: Determine release note
+         id: release_note
+         shell: bash
+         env:
++          EVENT_NAME: ${{ github.event_name }}
+           INPUT_RELEASE_NOTE: ${{ inputs.release_note }}
+           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+         run: |
+-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
++          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+             note="$INPUT_RELEASE_NOTE"
+           else
++            # Unauthenticated fetch: works because this repository is public
++            # and checkout uses persist-credentials: false. A private fork
++            # would need an auth header (e.g. http.extraheader) for this step.
+             remote_tag_ref="refs/release-tags/$RELEASE_TAG"
+             git fetch --force --no-tags origin "refs/tags/$RELEASE_TAG:$remote_tag_ref"
+             note="$(git for-each-ref --format='%(contents)' "$remote_tag_ref")"
+           fi
++          delim="EOF_$(openssl rand -hex 16)"
+           {
+-            echo 'note<<RELEASE_NOTE_EOF'
++            echo "note<<$delim"
+             echo "$note"
+-            echo 'RELEASE_NOTE_EOF'
++            echo "$delim"
+           } >> "$GITHUB_OUTPUT"
+ 
+       - name: Build and release
+-        uses: tauri-apps/tauri-action@v0
++        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+         env:
+           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+         with:
+           tagName: ${{ steps.tag.outputs.tag }}
+           releaseName: ${{ steps.tag.outputs.tag }}
+           releaseBody: ${{ steps.release_note.outputs.note }}
+           generateReleaseNotes: true
+           releaseDraft: false
+diff --git a/.github/workflows/linux-startup-tests.yml b/.github/workflows/linux-startup-tests.yml
+index 0cb00ce..56c285e 100644
+--- a/.github/workflows/linux-startup-tests.yml
++++ b/.github/workflows/linux-startup-tests.yml
+@@ -5,21 +5,21 @@ on:
+   push:
+     branches: [main, 'fix/**']
+ 
+ permissions:
+   contents: read
+ 
+ jobs:
+   linux-startup:
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@v4
+-      - uses: dtolnay/rust-toolchain@stable
+-      - uses: actions/setup-node@v4
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
++      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+         with:
+           node-version: '22'
+       - name: Test GTK module filtering
+         run: |
+           rustc --edition=2021 --test src-tauri/src/linux_gtk.rs -o "$RUNNER_TEMP/linux-gtk-tests"
+           "$RUNNER_TEMP/linux-gtk-tests"
+       - name: Test the Linux entry point before Tauri initialization
+         run: node --experimental-strip-types --test tests/linuxGtkStartup.test.ts
+diff --git a/.github/workflows/pull-request-validation.yml b/.github/workflows/pull-request-validation.yml
+index efe8707..b5e9a81 100644
+--- a/.github/workflows/pull-request-validation.yml
++++ b/.github/workflows/pull-request-validation.yml
+@@ -9,58 +9,56 @@ concurrency:
+ 
+ permissions:
+   contents: read
+ 
+ jobs:
+   frontend:
+     name: Frontend
+     runs-on: ubuntu-latest
+     steps:
+       - name: Checkout
+-        uses: actions/checkout@v5
++        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+ 
+       - name: Setup Node.js
+-        uses: actions/setup-node@v7
++        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+         with:
+           node-version: 24
+           package-manager-cache: false
+ 
+       - name: Setup pnpm
+-        uses: pnpm/action-setup@v4
+-        with:
+-          version: 9
++        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+ 
+       - name: Install frontend dependencies
+         run: pnpm install --frozen-lockfile
+ 
+       - name: Build frontend
+         run: pnpm build
+ 
+       - name: Run frontend tests
+         run: pnpm test
+ 
+   rust:
+     name: Rust tests and format
+     runs-on: ubuntu-22.04
+     steps:
+       - name: Checkout
+-        uses: actions/checkout@v5
++        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+         with:
+           fetch-depth: 0
+ 
+       - name: Install system dependencies
+         run: |
+           sudo apt-get update
+           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+ 
+       - name: Install Rust
+-        uses: dtolnay/rust-toolchain@stable
++        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+         with:
+           components: rustfmt
+ 
+       - name: Check changed Rust formatting
+         shell: bash
+         env:
+           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+         run: |
+           mapfile -t files < <(git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" -- 'src-tauri/**/*.rs')
+@@ -73,17 +71,17 @@ jobs:
+ 
+   platform-check:
+     name: Platform compile (${{ matrix.os }})
+     strategy:
+       fail-fast: false
+       matrix:
+         os: [macos-latest, windows-latest]
+     runs-on: ${{ matrix.os }}
+     steps:
+       - name: Checkout
+-        uses: actions/checkout@v5
++        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+ 
+       - name: Install Rust
+-        uses: dtolnay/rust-toolchain@stable
++        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+ 
+       - name: Compile platform-specific Rust
+         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+diff --git a/.github/workflows/updater-tests.yml b/.github/workflows/updater-tests.yml
+index 42f0ad2..4246587 100644
+--- a/.github/workflows/updater-tests.yml
++++ b/.github/workflows/updater-tests.yml
+@@ -5,16 +5,16 @@ on:
+   push:
+     branches: [main]
+ 
+ permissions:
+   contents: read
+ 
+ jobs:
+   updater-tests:
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@v4
+-      - uses: actions/setup-node@v4
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+         with:
+           node-version: "22"
+       - name: Run updater regression tests
+         run: npm run test:updater
+diff --git a/README.md b/README.md
+index 008f6b0..5b9cd0d 100644
+--- a/README.md
++++ b/README.md
+@@ -10,21 +10,21 @@
+ </p>
+ 
+ <div align="center">
+ 
+ [![](https://dcbadge.limes.pink/api/server/4QzyJTC3S)](https://discord.gg/4QzyJTC3S)
+ 
+ </div>
+ 
+ ## Features
+ 
+-- **Multi-Account Management** – Add, rename, mask, import, export, and manage multiple Codex accounts in one place
++- **Multi-Account Management** – Add, rename, mask, import, export (full backups are passphrase-protected), and manage multiple Codex accounts in one place
+ - **Quick Switching** – Switch between accounts from the main window, native tray menu, or tray popup while preserving rotated ChatGPT sessions
+ - **Usage Stats** – View account usage stats for OAuth accounts, including lifetime tokens, daily buckets, streaks, activity insights, and top integrations
+ - **Manual Reset Credits** – See available manual reset credits beside each account plan badge, with the closest expiry highlighted as it approaches
+ - **Automatic Warm-Up** – Warm up one account or all accounts manually, after each 5-hour reset window, or at specific scheduled times of day
+ - **System Tray Controls** – Use the tray popup to switch accounts, inspect quota and active-account stats, refresh usage, open the main window, or quit the app
+ - **Tray Display Modes** – Choose between the app icon with session percentage, a text-only hourly/weekly percentage display, or a hidden tray icon
+ - **macOS Dock Control** – Keep Codex Switcher in the Dock or run it as a menu bar only app, with a first-close prompt and a tray fallback
+ - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry
+ - **Blocked Switch Recovery** – Detect running Codex sessions and offer a force-close flow before retrying the account switch
+ - **Dual Login Mode** – Authenticate with ChatGPT OAuth or import existing `auth.json` files
+@@ -91,26 +91,47 @@ The built application will be in `src-tauri/target/release/bundle/`.
+ 
+ ### Run the Dashboard in a Browser
+ 
+ You can also serve the built dashboard over HTTP instead of opening the Tauri shell.
+ 
+ ```bash
+ # Build the frontend and start the web server on 0.0.0.0:3210
+ pnpm lan
+ ```
+ 
++On startup the server prints an access URL:
++
++```text
++Open: http://localhost:3210/#token=<token>
++```
++
++The token is a secret. Anyone who has it can control your accounts, so do not share the URL or paste it into chats or screenshots. The page moves the token out of the address bar after loading, but the full `#token=` URL may already have been recorded in browser history or synced between devices. Prefer a private window, or clear that history entry afterwards. When the server is bound to `0.0.0.0` it prints an extra reminder that the dashboard is reachable from your network.
++
+ Optional environment variables:
+ 
+ - `CODEX_SWITCHER_WEB_HOST` to override the bind host
+ - `CODEX_SWITCHER_WEB_PORT` to override the port
++- `CODEX_SWITCHER_WEB_TOKEN` to set your own token instead of a generated one. It must be at least 32 characters long and contain at least 8 distinct characters; weaker values are rejected at startup.
++
++The browser dashboard serves the same UI and backend actions through `/api/invoke/*`, which makes it usable over LAN, Tailscale, or a remote host tunnel.
++
++> **HTTP is cleartext.** The token and all account data cross the network unencrypted, so anyone on the path can read them. Do not expose the port on an untrusted network. Prefer keeping it on localhost and reaching it through `tailscale serve` or an SSH tunnel (`ssh -L 3210:localhost:3210 <host>`).
++
++Slim export is unavailable in web mode. Use the encrypted full backup instead.
++
++## Backups
++
++Full backups (`.cswf` files) are encrypted with a passphrase that you choose when you export:
+ 
+-The browser dashboard serves the same UI and backend actions through `/api/invoke/*`, which makes it usable over LAN, Tailscale, or a remote host tunnel when you expose the chosen port safely.
++- The passphrase must be at least 12 characters long. There is no way to recover a backup if you forget it.
++- Importing a backup asks for the same passphrase.
++- Older backups created before passphrases were required still import: leave the passphrase blank. Those files are protected only by a key that is public in the source code, so they are effectively unencrypted. Re-export them with a passphrase and delete the old files.
+ 
+ ## Usage and Reset Credits
+ 
+ Codex Switcher shows two kinds of account usage information:
+ 
+ - **Rate limits** – the account card shows the current 5-hour and weekly limit
+   windows, remaining percentage, reset timing, credit balance, and subscription
+   expiry when available.
+ - **Usage Stats** – ChatGPT OAuth accounts can expand the **Usage
+   Stats** panel to view stats such as lifetime tokens,
+diff --git a/package.json b/package.json
+index 66cde3e..cce2512 100644
+--- a/package.json
++++ b/package.json
+@@ -1,16 +1,17 @@
+ {
+   "name": "codex-switcher",
+   "private": true,
+   "version": "0.2.20",
+   "description": "A multi-account manager for Codex CLI",
+   "type": "module",
++  "packageManager": "pnpm@10.34.7",
+   "scripts": {
+     "dev": "vite",
+     "build": "tsc && vite build",
+     "test:desktop-reopen": "node --experimental-strip-types --test tests/desktopReopen.test.ts",
+     "test:web-token": "node --experimental-strip-types --test tests/webToken.test.ts",
+     "test:browser-runtime": "node --experimental-strip-types --test tests/browserRuntime.test.ts",
+     "test:close-preference": "node --experimental-strip-types --test tests/codexClosePreference.test.ts",
+     "test:reset-credits": "node --experimental-strip-types --test tests/resetCredits.test.ts",
+     "test:updater": "node --experimental-strip-types --test tests/updateInstallation.test.ts tests/updaterToolchain.test.ts",
+     "preview": "vite preview",
+diff --git a/src-tauri/src/commands/process.rs b/src-tauri/src/commands/process.rs
+index a4616e7..48bfcee 100644
+--- a/src-tauri/src/commands/process.rs
++++ b/src-tauri/src/commands/process.rs
+@@ -1319,24 +1319,33 @@ fn find_windows_codex_shortcuts() -> Vec<std::path::PathBuf> {
+     }
+ 
+     candidates
+         .into_iter()
+         .filter(|path| path.is_file())
+         .collect()
+ }
+ 
+ #[cfg(windows)]
+ fn open_windows_shortcut(path: &std::path::Path) -> bool {
+-    let mut command = Command::new("cmd.exe");
+-    command.creation_flags(CREATE_NO_WINDOW);
+-    command.arg("/C").arg("start").arg("").arg(path);
+-    command_succeeds(&mut command)
++    // Launch via an absolute explorer.exe path (no PATH lookup, no cmd.exe).
++    // The exit code is deliberately ignored: explorer.exe commonly exits with 1
++    // even when it opened the shortcut, so checking it (as `command_succeeds`
++    // does) would make the caller try every candidate shortcut.
++    let explorer = std::env::var_os("SystemRoot")
++        .map(std::path::PathBuf::from)
++        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
++        .join("explorer.exe");
++    Command::new(explorer)
++        .arg(path)
++        .creation_flags(CREATE_NO_WINDOW)
++        .spawn()
++        .is_ok()
+ }
+ 
+ #[cfg(windows)]
+ fn find_windows_codex_apps_in_programs() -> Vec<std::path::PathBuf> {
+     let mut candidates = Vec::new();
+ 
+     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+         return candidates;
+     };
+ 
+diff --git a/src-tauri/tauri.conf.json b/src-tauri/tauri.conf.json
+index 9d4881f..21a74e5 100644
+--- a/src-tauri/tauri.conf.json
++++ b/src-tauri/tauri.conf.json
+@@ -14,21 +14,23 @@
+     "windows": [
+       {
+         "title": "Codex Switcher",
+         "width": 900,
+         "height": 700,
+         "minWidth": 600,
+         "minHeight": 500
+       }
+     ],
+     "security": {
+-      "csp": null
++      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: http://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
++      "devCsp": null,
++      "freezePrototype": true
+     }
+   },
+   "bundle": {
+     "active": true,
+     "targets": "all",
+     "icon": [
+       "icons/32x32.png",
+       "icons/128x128.png",
+       "icons/128x128@2x.png",
+       "icons/icon.icns",

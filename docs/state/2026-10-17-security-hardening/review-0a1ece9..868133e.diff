@@ -1,0 +1,644 @@
+# Review package: 0a1ece9..HEAD
+
+## Commits
+868133e feat: web token auth and backup passphrase UI
+
+## Files changed
+ package.json                             |   1 +
+ src/App.tsx                              |  46 ++++++++---
+ src/components/BackupPassphraseModal.tsx | 135 +++++++++++++++++++++++++++++++
+ src/components/index.ts                  |   1 +
+ src/lib/platform.ts                      |  72 +++++++++++++++--
+ tests/webToken.test.ts                   |  64 +++++++++++++++
+ 6 files changed, 303 insertions(+), 16 deletions(-)
+
+## Diff
+diff --git a/package.json b/package.json
+index 2127aa2..66cde3e 100644
+--- a/package.json
++++ b/package.json
+@@ -1,20 +1,21 @@
+ {
+   "name": "codex-switcher",
+   "private": true,
+   "version": "0.2.20",
+   "description": "A multi-account manager for Codex CLI",
+   "type": "module",
+   "scripts": {
+     "dev": "vite",
+     "build": "tsc && vite build",
+     "test:desktop-reopen": "node --experimental-strip-types --test tests/desktopReopen.test.ts",
++    "test:web-token": "node --experimental-strip-types --test tests/webToken.test.ts",
+     "test:browser-runtime": "node --experimental-strip-types --test tests/browserRuntime.test.ts",
+     "test:close-preference": "node --experimental-strip-types --test tests/codexClosePreference.test.ts",
+     "test:reset-credits": "node --experimental-strip-types --test tests/resetCredits.test.ts",
+     "test:updater": "node --experimental-strip-types --test tests/updateInstallation.test.ts tests/updaterToolchain.test.ts",
+     "preview": "vite preview",
+     "tauri": "sh ./scripts/tauri.sh",
+     "tauri:win": "tauri",
+     "lan": "pnpm build && cargo run --manifest-path src-tauri/Cargo.toml --bin codex-web",
+     "version:bump": "node scripts/bump-version.mjs",
+     "version:patch": "node scripts/bump-version.mjs patch",
+diff --git a/src/App.tsx b/src/App.tsx
+index 0dacc7b..53f234f 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1,19 +1,19 @@
+ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+ import { useAccounts } from "./hooks/useAccounts";
+ import { useDesktopReopen } from "./hooks/useDesktopReopen";
+ import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
+ import { SettingsModal } from "./components/SettingsModal";
+ import { finishForceClose, type DesktopReopenPreference } from "./lib/desktopReopen";
+ import type { CodexClosePreference } from "./lib/codexClosePreference";
+ import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
+-import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
++import { AccountCard, AddAccountModal, BackupPassphraseModal, UpdateChecker, WindowResizeBorders } from "./components";
+ import type { AccountWithUsage, CodexProcessInfo, DockDisplayMode, UsageInfo } from "./types";
+ import {
+   exportFullBackupFile,
+   importFullBackupFile,
+   isTauriRuntime,
+   invokeBackend,
+ } from "./lib/platform";
+ import {
+   applyTheme,
+   readStoredTheme,
+@@ -182,20 +182,23 @@ function App() {
+     importAccountsSlimText,
+     startOAuthLogin,
+     completeOAuthLogin,
+     cancelOAuthLogin,
+     loadMaskedAccountIds,
+     saveMaskedAccountIds,
+   } = useAccounts();
+ 
+   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
++  const [backupPassphraseMode, setBackupPassphraseMode] = useState<
++    "export" | "import" | null
++  >(null);
+   const [configModalMode, setConfigModalMode] = useState<"slim_export" | "slim_import">(
+     "slim_export"
+   );
+   const [configPayload, setConfigPayload] = useState("");
+   const [configModalError, setConfigModalError] = useState<string | null>(null);
+   const [configCopied, setConfigCopied] = useState(false);
+   const [switchingId, setSwitchingId] = useState<string | null>(null);
+   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+   const [processInfo, setProcessInfo] = useState<CodexProcessInfo | null>(null);
+   const [pendingSwitchAccountId, setPendingSwitchAccountId] = useState<string | null>(null);
+@@ -1123,20 +1126,27 @@ function App() {
+     const now = new Date();
+     const nowMinutes = now.getHours() * 60 + now.getMinutes();
+     const upcoming = timedWarmupTimes.find((time) => {
+       const [hours, minutes] = time.split(":").map(Number);
+       return hours * 60 + minutes > nowMinutes;
+     });
+     return `Timed: ${upcoming ?? timedWarmupTimes[0]}`;
+   }, [timedWarmupEnabled, timedWarmupRunning, timedWarmupTimes]);
+ 
+   const handleExportSlimText = async () => {
++    if (!isTauriRuntime()) {
++      showWarmupToast(
++        "Slim export is unavailable in web mode; use the encrypted full backup",
++        true
++      );
++      return;
++    }
+     setConfigModalMode("slim_export");
+     setConfigModalError(null);
+     setConfigPayload("");
+     setConfigCopied(false);
+     setIsConfigModalOpen(true);
+ 
+     try {
+       setIsExportingSlim(true);
+       const payload = await exportAccountsSlimText();
+       setConfigPayload(payload);
+@@ -1177,49 +1187,55 @@ function App() {
+     } catch (err) {
+       console.error("Failed to import slim text:", err);
+       const message = err instanceof Error ? err.message : String(err);
+       setConfigModalError(message);
+       showWarmupToast("Slim import failed", true);
+     } finally {
+       setIsImportingSlim(false);
+     }
+   };
+ 
+-  const handleExportFullFile = async () => {
++  const handleExportFullFile = async (passphrase: string) => {
+     try {
+       setIsExportingFull(true);
+-      const exported = await exportFullBackupFile();
++      const exported = await exportFullBackupFile(passphrase);
+       if (!exported) return;
+       showWarmupToast("Full encrypted file exported.");
+     } catch (err) {
+       console.error("Failed to export full encrypted file:", err);
+-      showWarmupToast("Full export failed", true);
++      showWarmupToast(
++        `Full export failed: ${err instanceof Error ? err.message : String(err)}`,
++        true
++      );
+     } finally {
+       setIsExportingFull(false);
+     }
+   };
+ 
+-  const handleImportFullFile = async () => {
++  const handleImportFullFile = async (passphrase: string) => {
+     try {
+       setIsImportingFull(true);
+-      const summary = await importFullBackupFile();
++      const summary = await importFullBackupFile(passphrase);
+       if (!summary) return;
+       const accountList = await loadAccounts();
+       await refreshUsage(accountList);
+       const maskedIds = await loadMaskedAccountIds();
+       setMaskedAccounts(new Set(maskedIds));
+       showWarmupToast(
+         `Imported ${summary.imported_count}, skipped ${summary.skipped_count} (total ${summary.total_in_payload})`
+       );
+     } catch (err) {
+       console.error("Failed to import full encrypted file:", err);
+-      showWarmupToast("Full import failed", true);
++      showWarmupToast(
++        `Full import failed: ${err instanceof Error ? err.message : String(err)}`,
++        true
++      );
+     } finally {
+       setIsImportingFull(false);
+     }
+   };
+ 
+   const handleOpenCodexApp = async () => {
+     try {
+       setIsOpeningCodex(true);
+       await invokeBackend("open_codex_app");
+       showWarmupToast("Codex app opened.");
+@@ -1695,31 +1711,31 @@ function App() {
+                         openImportSlimTextModal();
+                       }}
+                       disabled={isImportingSlim}
+                       className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                     >
+                       {isImportingSlim ? "Importing..." : "Import Slim Text"}
+                     </button>
+                     <button
+                       onClick={() => {
+                         setIsActionsMenuOpen(false);
+-                        void handleExportFullFile();
++                        setBackupPassphraseMode("export");
+                       }}
+                       disabled={isExportingFull}
+                       className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                     >
+                       {isExportingFull ? "Exporting..." : "Export Full Encrypted File"}
+                     </button>
+                     <button
+                       onClick={() => {
+                         setIsActionsMenuOpen(false);
+-                        void handleImportFullFile();
++                        setBackupPassphraseMode("import");
+                       }}
+                       disabled={isImportingFull}
+                       className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                     >
+                       {isImportingFull ? "Importing..." : "Import Full Encrypted File"}
+                     </button>
+                   </div>
+                 )}
+               </div>
+             </div>
+@@ -2145,20 +2161,32 @@ function App() {
+                 disabled={isCompletingCloseBehavior}
+                 className="px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
+               >
+                 Menu Bar Only
+               </button>
+             </div>
+           </div>
+         </div>
+       )}
+ 
++      <BackupPassphraseModal
++        mode={backupPassphraseMode ?? "export"}
++        isOpen={backupPassphraseMode !== null}
++        onClose={() => setBackupPassphraseMode(null)}
++        onSubmit={(passphrase) => {
++          const mode = backupPassphraseMode;
++          setBackupPassphraseMode(null);
++          if (mode === "export") void handleExportFullFile(passphrase);
++          else if (mode === "import") void handleImportFullFile(passphrase);
++        }}
++      />
++
+       {/* Add Account Modal */}
+       <AddAccountModal
+         isOpen={isAddModalOpen}
+         onClose={() => setIsAddModalOpen(false)}
+         onImportFile={importFromFile}
+         onStartOAuth={startOAuthLogin}
+         onCompleteOAuth={completeOAuthLogin}
+         onCancelOAuth={cancelOAuthLogin}
+       />
+ 
+diff --git a/src/components/BackupPassphraseModal.tsx b/src/components/BackupPassphraseModal.tsx
+new file mode 100644
+index 0000000..bbd9594
+--- /dev/null
++++ b/src/components/BackupPassphraseModal.tsx
+@@ -0,0 +1,135 @@
++import { useEffect, useState } from "react";
++import { isValidNewPassphrase } from "../lib/platform";
++
++interface BackupPassphraseModalProps {
++  mode: "export" | "import";
++  isOpen: boolean;
++  onSubmit: (passphrase: string) => void;
++  onClose: () => void;
++}
++
++export function BackupPassphraseModal({
++  mode,
++  isOpen,
++  onSubmit,
++  onClose,
++}: BackupPassphraseModalProps) {
++  const [passphrase, setPassphrase] = useState("");
++  const [confirm, setConfirm] = useState("");
++
++  useEffect(() => {
++    if (!isOpen) {
++      setPassphrase("");
++      setConfirm("");
++    }
++  }, [isOpen]);
++
++  if (!isOpen) return null;
++
++  const isExport = mode === "export";
++  const tooShort = isExport && passphrase.length > 0 && !isValidNewPassphrase(passphrase);
++  const mismatch = isExport && confirm.length > 0 && confirm !== passphrase;
++  const canSubmit = isExport
++    ? isValidNewPassphrase(passphrase) && passphrase === confirm
++    : true;
++
++  const submit = () => {
++    if (!canSubmit) return;
++    onSubmit(passphrase);
++  };
++
++  const inputClassName =
++    "w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100";
++
++  return (
++    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
++      <form
++        role="dialog"
++        aria-modal="true"
++        aria-labelledby="backup-passphrase-title"
++        onSubmit={(event) => {
++          event.preventDefault();
++          submit();
++        }}
++        className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl"
++      >
++        <div className="p-5 border-b border-gray-100 dark:border-gray-800">
++          <h2
++            id="backup-passphrase-title"
++            className="text-lg font-semibold text-gray-900 dark:text-gray-100"
++          >
++            {isExport ? "Protect Backup with a Passphrase" : "Enter Backup Passphrase"}
++          </h2>
++        </div>
++        <div className="p-5 space-y-3">
++          <label
++            htmlFor="backup-passphrase"
++            className="block text-sm font-medium text-gray-900 dark:text-gray-100"
++          >
++            Passphrase
++          </label>
++          <input
++            id="backup-passphrase"
++            type="password"
++            autoFocus
++            autoComplete={isExport ? "new-password" : "current-password"}
++            value={passphrase}
++            onChange={(event) => setPassphrase(event.target.value)}
++            className={inputClassName}
++          />
++          {isExport ? (
++            <>
++              <label
++                htmlFor="backup-passphrase-confirm"
++                className="block text-sm font-medium text-gray-900 dark:text-gray-100"
++              >
++                Confirm passphrase
++              </label>
++              <input
++                id="backup-passphrase-confirm"
++                type="password"
++                autoComplete="new-password"
++                value={confirm}
++                onChange={(event) => setConfirm(event.target.value)}
++                className={inputClassName}
++              />
++              <p className="text-xs text-gray-500 dark:text-gray-400">
++                At least 12 characters. You will need this passphrase to restore the backup.
++              </p>
++              {tooShort && (
++                <p role="alert" className="text-sm text-red-600 dark:text-red-300">
++                  Passphrase must be at least 12 characters
++                </p>
++              )}
++              {mismatch && (
++                <p role="alert" className="text-sm text-red-600 dark:text-red-300">
++                  Passphrases do not match
++                </p>
++              )}
++            </>
++          ) : (
++            <p className="text-xs text-gray-500 dark:text-gray-400">
++              Leave blank for backups made before this version
++            </p>
++          )}
++        </div>
++        <div className="flex justify-end gap-2 p-5 border-t border-gray-100 dark:border-gray-800">
++          <button
++            type="button"
++            onClick={onClose}
++            className="px-4 py-2 text-sm font-medium rounded-lg bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200"
++          >
++            Cancel
++          </button>
++          <button
++            type="submit"
++            disabled={!canSubmit}
++            className="px-4 py-2 text-sm font-medium rounded-lg bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900 disabled:opacity-50"
++          >
++            {isExport ? "Export" : "Import"}
++          </button>
++        </div>
++      </form>
++    </div>
++  );
++}
+diff --git a/src/components/index.ts b/src/components/index.ts
+index d62f9f0..220887b 100644
+--- a/src/components/index.ts
++++ b/src/components/index.ts
+@@ -1,6 +1,7 @@
+ export { AccountCard } from "./AccountCard";
++export { BackupPassphraseModal } from "./BackupPassphraseModal";
+ export { UsageBar } from "./UsageBar";
+ export { AddAccountModal } from "./AddAccountModal";
+ export { AccountUsageStats } from "./AccountUsageStats";
+ export { UpdateChecker } from "./UpdateChecker";
+ export { WindowResizeBorders } from "./WindowResizeBorders";
+diff --git a/src/lib/platform.ts b/src/lib/platform.ts
+index 7dca931..5410476 100644
+--- a/src/lib/platform.ts
++++ b/src/lib/platform.ts
+@@ -1,39 +1,93 @@
+ import type { ImportAccountsSummary } from "../types";
+ 
+ export type FileSource = string | File;
+ 
+ export function isTauriRuntime(): boolean {
+   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+ }
+ 
++export const WEB_TOKEN_STORAGE_KEY = "codex-switcher-web-token";
++
++const WEB_AUTH_ERROR =
++  "Web access token missing or invalid \u2014 reopen the URL printed by codex-web";
++
++export function extractTokenFromHash(hash: string): string | null {
++  const params = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash);
++  const token = params.get("token");
++  return token ? token : null;
++}
++
++export function webAuthErrorMessage(status: number): string | null {
++  return status === 401 ? WEB_AUTH_ERROR : null;
++}
++
++export function isValidNewPassphrase(p: string): boolean {
++  return [...p].length >= 12;
++}
++
++function readStoredWebToken(): string | null {
++  try {
++    return globalThis.sessionStorage?.getItem(WEB_TOKEN_STORAGE_KEY) ?? null;
++  } catch {
++    return null;
++  }
++}
++
++function captureWebTokenFromUrl(): void {
++  if (typeof window === "undefined" || isTauriRuntime()) return;
++  const token = extractTokenFromHash(window.location.hash);
++  if (!token) return;
++  try {
++    window.sessionStorage.setItem(WEB_TOKEN_STORAGE_KEY, token);
++  } catch {
++    // Storage unavailable; the token is still stripped from the URL below.
++  }
++  try {
++    window.history.replaceState(
++      null,
++      "",
++      window.location.pathname + window.location.search
++    );
++  } catch {
++    // Ignore history failures.
++  }
++}
++
++captureWebTokenFromUrl();
++
+ export async function invokeBackend<T>(
+   command: string,
+   args?: Record<string, unknown>
+ ): Promise<T> {
+   if (isTauriRuntime()) {
+     const { invoke } = await import("@tauri-apps/api/core");
+     return invoke<T>(command, args);
+   }
+ 
++  const headers: Record<string, string> = { "Content-Type": "application/json" };
++  const token = readStoredWebToken();
++  if (token) headers.Authorization = `Bearer ${token}`;
++
+   const response = await fetch(`/api/invoke/${command}`, {
+     method: "POST",
+-    headers: { "Content-Type": "application/json" },
++    headers,
+     body: JSON.stringify(args ?? {}),
+   });
+ 
+   const payload = await readJsonResponse(response);
+   if (!response.ok) {
+     const message =
+-      typeof payload?.error === "string"
++      webAuthErrorMessage(response.status) ??
++      (typeof payload?.error === "string"
+         ? payload.error
+-        : `Request failed with status ${response.status}`;
++        : `Request failed with status ${response.status}`);
+     throw new Error(message);
+   }
+ 
+   return payload as T;
+ }
+ 
+ export async function openExternalUrl(url: string): Promise<void> {
+   if (isTauriRuntime()) {
+     const { openUrl } = await import("@tauri-apps/plugin-opener");
+     await openUrl(url);
+@@ -52,64 +106,68 @@ export async function pickAuthJsonFile(): Promise<FileSource | null> {
+       title: "Select auth.json file",
+     });
+ 
+     if (!selected || Array.isArray(selected)) return null;
+     return selected;
+   }
+ 
+   return pickBrowserFile(".json,application/json");
+ }
+ 
+-export async function exportFullBackupFile(): Promise<boolean> {
++export async function exportFullBackupFile(passphrase: string): Promise<boolean> {
+   if (isTauriRuntime()) {
+     const { save } = await import("@tauri-apps/plugin-dialog");
+     const selected = await save({
+       title: "Export Full Encrypted Account Config",
+       defaultPath: "codex-switcher-full.cswf",
+       filters: [{ name: "Codex Switcher Full Backup", extensions: ["cswf"] }],
+     });
+ 
+     if (!selected) return false;
+-    await invokeBackend("export_accounts_full_encrypted_file", { path: selected });
++    await invokeBackend("export_accounts_full_encrypted_file", { path: selected, passphrase });
+     return true;
+   }
+ 
+-  const contentsBase64 = await invokeBackend<string>("export_accounts_full_encrypted_bytes");
++  const contentsBase64 = await invokeBackend<string>("export_accounts_full_encrypted_bytes", {
++    passphrase,
++  });
+   downloadBase64File(
+     contentsBase64,
+     "codex-switcher-full.cswf",
+     "application/octet-stream"
+   );
+   return true;
+ }
+ 
+-export async function importFullBackupFile(): Promise<ImportAccountsSummary | null> {
++export async function importFullBackupFile(passphrase?: string): Promise<ImportAccountsSummary | null> {
+   if (isTauriRuntime()) {
+     const { open } = await import("@tauri-apps/plugin-dialog");
+     const selected = await open({
+       multiple: false,
+       title: "Import Full Encrypted Account Config",
+       filters: [{ name: "Codex Switcher Full Backup", extensions: ["cswf"] }],
+     });
+ 
+     if (!selected || Array.isArray(selected)) return null;
+     return invokeBackend<ImportAccountsSummary>("import_accounts_full_encrypted_file", {
+       path: selected,
++      passphrase: passphrase || null,
+     });
+   }
+ 
+   const selected = await pickBrowserFile(".cswf,application/octet-stream");
+   if (!selected) return null;
+ 
+   const contentsBase64 = await fileToBase64(selected);
+   return invokeBackend<ImportAccountsSummary>("import_accounts_full_encrypted_bytes", {
+     contentsBase64,
++    passphrase: passphrase || null,
+   });
+ }
+ 
+ export function describeFileSource(source: FileSource | null): string {
+   if (!source) return "No file selected";
+   return typeof source === "string" ? source : source.name;
+ }
+ 
+ async function fileToBase64(file: File): Promise<string> {
+   const bytes = new Uint8Array(await file.arrayBuffer());
+diff --git a/tests/webToken.test.ts b/tests/webToken.test.ts
+new file mode 100644
+index 0000000..67969ca
+--- /dev/null
++++ b/tests/webToken.test.ts
+@@ -0,0 +1,64 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import {
++  WEB_TOKEN_STORAGE_KEY,
++  extractTokenFromHash,
++  invokeBackend,
++  isValidNewPassphrase,
++  webAuthErrorMessage,
++} from "../src/lib/platform.ts";
++
++const AUTH_MESSAGE =
++  "Web access token missing or invalid — reopen the URL printed by codex-web";
++
++test("extractTokenFromHash parses the token fragment", () => {
++  assert.equal(extractTokenFromHash("#token=abc"), "abc");
++  assert.equal(extractTokenFromHash("#foo=1&token=abc"), "abc");
++  assert.equal(extractTokenFromHash("#token=a%2Bb"), "a+b");
++});
++
++test("extractTokenFromHash returns null when absent or empty", () => {
++  assert.equal(extractTokenFromHash(""), null);
++  assert.equal(extractTokenFromHash("#foo=1"), null);
++  assert.equal(extractTokenFromHash("#token="), null);
++});
++
++test("webAuthErrorMessage maps only 401", () => {
++  assert.equal(webAuthErrorMessage(401), AUTH_MESSAGE);
++  assert.equal(webAuthErrorMessage(400), null);
++});
++
++test("invokeBackend sends the bearer token and maps 401", async () => {
++  const realFetch = globalThis.fetch;
++  const sessionDesc = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
++  const store = new Map<string, string>([[WEB_TOKEN_STORAGE_KEY, "tok"]]);
++  const calls: RequestInit[] = [];
++  Object.defineProperty(globalThis, "sessionStorage", {
++    configurable: true,
++    value: {
++      getItem: (k: string) => store.get(k) ?? null,
++      setItem: (k: string, v: string) => void store.set(k, v),
++      removeItem: (k: string) => void store.delete(k),
++    },
++  });
++  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
++    calls.push(init ?? {});
++    return new Response("", { status: 401 });
++  }) as typeof fetch;
++  try {
++    await assert.rejects(invokeBackend("list_accounts"), new Error(AUTH_MESSAGE));
++    const headers = calls[0].headers as Record<string, string>;
++    assert.equal(headers.Authorization, "Bearer tok");
++    assert.equal(headers["Content-Type"], "application/json");
++  } finally {
++    globalThis.fetch = realFetch;
++    if (sessionDesc) Object.defineProperty(globalThis, "sessionStorage", sessionDesc);
++    else delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
++  }
++});
++
++test("isValidNewPassphrase counts Unicode scalars", () => {
++  assert.equal(isValidNewPassphrase("abcdefghijkl"), true);
++  assert.equal(isValidNewPassphrase("😀😀😀😀😀😀"), false);
++  assert.equal(isValidNewPassphrase("ééééééééééé1"), true);
++});
