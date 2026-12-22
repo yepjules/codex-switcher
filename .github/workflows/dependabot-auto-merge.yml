@@ -1,0 +1,138 @@
+name: Dependabot auto-merge
+
+# Use the default branch's policy after PR CI. Never check out or execute PR code here.
+on:
+  workflow_run:
+    workflows: ["Linux startup regression tests", "Updater regression tests", "Pull Request Validation"]
+    types: [completed]
+    branches: ['dependabot/**']
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    if: >-
+      github.repository == 'yepjules/codex-switcher' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: dependabot-merge-${{ github.event.workflow_run.head_sha }}
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Verify signed updates, changed files and tests for this exact commit
+        shell: ruby {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          require 'json'
+          require 'open3'
+          require 'yaml'
+
+          def hold(reason)
+            puts "Left for review: #{reason}"
+            exit 0
+          end
+
+          def api(path)
+            out, status = Open3.capture2('gh', 'api', "repos/#{ENV.fetch('GITHUB_REPOSITORY')}/#{path}")
+            abort 'Could not verify GitHub state' unless status.success?
+            JSON.parse(out)
+          end
+
+          event = JSON.parse(File.read(ENV.fetch('GITHUB_EVENT_PATH')))
+          run = event.fetch('workflow_run')
+          sha = run.fetch('head_sha')
+          repo = ENV.fetch('GITHUB_REPOSITORY')
+          bot = 'dependabot[bot]'
+          prs = run.fetch('pull_requests')
+          hold('ambiguous run') unless prs.size == 1 && prs.first.dig('head', 'sha') == sha
+          number = Integer(prs.first.fetch('number'))
+          path = "pulls/#{number}"
+          eligible = lambda do |pr|
+            pr['state'] == 'open' && !pr['draft'] && pr['commits'] == 1 &&
+              pr.dig('user', 'login') == bot && pr.dig('head', 'repo', 'full_name') == repo &&
+              pr.dig('head', 'sha') == sha && pr.dig('head', 'ref') == run['head_branch'] &&
+              pr.dig('base', 'ref') == event.dig('repository', 'default_branch')
+          end
+          pr = api(path)
+          hold('not a current Dependabot PR') unless eligible.call(pr)
+          commit = api("commits/#{sha}")
+          hold('unverified commit') unless commit.dig('author', 'login') == bot &&
+            commit.dig('commit', 'verification', 'verified') == true
+
+          # Security groups may omit update-type. Match each signed version pair by name.
+          message = commit.dig('commit', 'message')
+          block = message[/^---\n(updated-dependencies:\n.*?^\.\.\.)$/m, 1]
+          hold('missing dependency metadata') unless block
+          deps = YAML.safe_load(block).fetch('updated-dependencies')
+          hold('empty update') unless deps.is_a?(Array) && !deps.empty?
+          pairs = message.scan(/^Updates `([^`]+)` from (\S+) to (\S+)$/)
+          deps.each do |dep|
+            kind = dep['update-type']
+            if kind
+              hold('major or unknown update') unless %w[version-update:semver-minor version-update:semver-patch].include?(kind)
+              next
+            end
+            index = pairs.index { |name, _, to| name == dep['dependency-name'] && to == dep['dependency-version'].to_s }
+            versions = index && pairs.delete_at(index).last(2)
+            versions ||= message.match(/^Bumps .+ from (\S+) to (\S+)\.$/)&.captures if deps.one?
+            hold('missing version pair') unless versions && versions.last == dep['dependency-version'].to_s
+            hold('ambiguous version') unless versions.all? { |v| v.match?(/\Av?\d+\.\d+\.\d+\z/) }
+            old, new = versions.map { |v| v.delete_prefix('v').split('.').map(&:to_i) }
+            hold('major or non-increasing version') unless old.first == new.first && (new <=> old) == 1
+          end
+
+          files = api("#{path}/files?per_page=100")
+          hold('incomplete diff') unless files.size == pr['changed_files'] && !files.empty?
+          allowed = [
+            "package.json",
+            "pnpm-lock.yaml",
+            "src-tauri/Cargo.lock",
+            "src-tauri/Cargo.toml"
+          ]
+          hold('outside tested dependencies') unless files.all? { |f| f['status'] == 'modified' && allowed.include?(f['filename']) }
+          required = {
+            "linux-startup-tests.yml" => [
+              "linux-startup"
+            ],
+            "updater-tests.yml" => [
+              "updater-tests"
+            ],
+            "pull-request-validation.yml" => [
+              "Frontend",
+              "Platform compile (macos-latest)",
+              "Platform compile (windows-latest)",
+              "Rust tests and format"
+            ]
+          }
+
+          # Require successful PR workflows and actual jobs, including every test matrix leg.
+          runs = api("actions/runs?event=pull_request&head_sha=#{sha}&per_page=100").fetch('workflow_runs')
+          required.each do |workflow, names|
+            ci = runs.select { |r| r['path'] == ".github/workflows/#{workflow}" }.max_by { |r| r['id'] }
+            hold('CI missing or not green') unless ci && ci['conclusion'] == 'success' &&
+              ci['pull_requests'].any? { |p| p['number'] == number && p.dig('head', 'sha') == sha }
+            jobs = api("actions/runs/#{ci.fetch('id')}/jobs?per_page=100").fetch('jobs')
+            passed = jobs.select { |j| j['conclusion'] == 'success' }.map { |j| j['name'] }
+            hold('missing or skipped tests') unless (names - passed).empty?
+          end
+          # Push checks can finish shortly after PR checks. Never queue a failing or stale head.
+          12.times do
+            current = api(path)
+            hold('PR changed or conflicted') unless eligible.call(current) && current['mergeable'] != false
+            checks = api("commits/#{sha}/check-runs?per_page=100")
+            rows = checks.fetch('check_runs')
+            hold('incomplete checks') unless rows.size == checks['total_count'] && !rows.empty?
+            hold('failed check') if rows.any? { |c| c['conclusion'] && !%w[success neutral skipped].include?(c['conclusion']) }
+            if current['mergeable_state'] == 'clean' && current['mergeable'] && rows.all? { |c| c['status'] == 'completed' }
+              exec 'gh', 'pr', 'merge', number.to_s, '--repo', repo, '--auto', '--squash', '--match-head-commit', sha
+            end
+            sleep 10
+          end
+          hold('still awaiting checks or review')
